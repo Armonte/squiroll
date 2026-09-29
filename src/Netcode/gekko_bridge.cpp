@@ -1378,6 +1378,9 @@ static uint32_t g_icring_n = 0;
 // as average microseconds per call. Shows whether the stress-rig frame time
 // is the snapshot or the 9x game simulation.
 static uint64_t g_perf_save = 0, g_perf_load = 0, g_perf_adv = 0;
+// advance split (PROFILE): RunOneFrame(g_main) vs Act::ScriptAPI::Update vs the
+// input plumbing (inject + reader rebind). Names where the ~1.2 ms advance goes.
+static uint64_t g_perf_run = 0, g_perf_act = 0, g_perf_inp = 0;
 static uint32_t g_perf_nsave = 0, g_perf_nload = 0, g_perf_nadv = 0;
 // save split: small-section serialization vs snapshot_ring::capture.
 static uint64_t g_perf_sblob = 0, g_perf_cap = 0;
@@ -2900,9 +2903,12 @@ void advance_one_frame() {
                    (int)forced_inputs_active,
                    forced_inputs[0], forced_inputs[1]);
     }
+    LARGE_INTEGER _ai0; QueryPerformanceCounter(&_ai0);
     if (forced_inputs_active) {
         inject_forced_inputs_into_recorder();
     }
+    LARGE_INTEGER _ai1; QueryPerformanceCounter(&_ai1);
+    g_perf_inp += (uint64_t)(_ai1.QuadPart - _ai0.QuadPart);
     // REMOTE-READER REBIND (the residual desync class): the REMOTE player's
     // visible InputGlobal reads through a network-gated reader (obj at
     // InputGlobal+188; vfunc+8) whose availability bookkeeping rolls back,
@@ -3351,7 +3357,10 @@ void advance_one_frame() {
         if (rf2 > 0 && g_trace_frame > 0 && (g_trace_frame % rf2) == 0)
             set_battle_int(_SC("time"), 60);   // 1 s left -> deterministic timeout
     }
+    LARGE_INTEGER _ar0; QueryPerformanceCounter(&_ar0);
     update_related(*MAIN_SCRIPTAPI_PTR);                    // RunOneFrame(g_main), once
+    LARGE_INTEGER _ar1; QueryPerformanceCounter(&_ar1);
+    g_perf_run += (uint64_t)(_ar1.QuadPart - _ar0.QuadPart);
     if (igx_on)
         log_printf("[igx] f=%d rb=%d POST-run  p0(x=%d y=%d b1=%d b2=%d b3=%d) p1(x=%d y=%d b1=%d)\n",
                    g_trace_frame, g_trace_rb,
@@ -3364,7 +3373,10 @@ void advance_one_frame() {
     log_state_fingerprint(g_trace_frame, g_trace_rb, "post-run");
     if (rb_diag_enabled()) battle_pools::log_fingerprint("post-run");
     if (trace) log_printf("[gekko_bridge] advance: -> ScriptAPI::Update\n");
+    LARGE_INTEGER _aa0; QueryPerformanceCounter(&_aa0);
     Act_ScriptAPI_ptr->vftable->Update(Act_ScriptAPI_ptr);  // Act::ScriptAPI::Update
+    LARGE_INTEGER _aa1; QueryPerformanceCounter(&_aa1);
+    g_perf_act += (uint64_t)(_aa1.QuadPart - _aa0.QuadPart);
     if (igx_on)
         log_printf("[igx] f=%d rb=%d POST-act  p0(x=%d y=%d b1=%d b2=%d b3=%d) p1(x=%d y=%d b1=%d)\n",
                    g_trace_frame, g_trace_rb,
@@ -5406,7 +5418,13 @@ bool tick() {
                                _us(g_perf_cap, g_perf_nsave),
                                _us(g_perf_load, g_perf_nload),
                                g_perf_nsave, g_perf_nload);
+                    log_printf("[perf-adv] us/advance: run=%u act=%u inp=%u (of %u)\n",
+                               _us(g_perf_run, g_perf_nadv),
+                               _us(g_perf_act, g_perf_nadv),
+                               _us(g_perf_inp, g_perf_nadv),
+                               _us(g_perf_adv, g_perf_nadv));
                     g_perf_save = g_perf_load = g_perf_adv = 0;
+                    g_perf_run = g_perf_act = g_perf_inp = 0;
                     g_perf_sblob = g_perf_cap = 0;
                     g_perf_nsave = g_perf_nload = g_perf_nadv = 0;
                 }
