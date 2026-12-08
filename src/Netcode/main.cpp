@@ -488,7 +488,11 @@ bool common_init(
 static void yes_tampering() {
     static constexpr uintptr_t tamper_patch_addrs[] = {
         0x12E820,
-        //0x130630,
+        // sub_530630: dual-process self-debug watchdog. Calls
+        // EnumProcessModules(..., lpcbNeeded=NULL), which Win10 tolerated
+        // but Win11 crashes on (kernelbase!EnumProcessModules+0x145).
+        // Must be RET'd on Win11; harmless on older Windows.
+        0x130630,
         0x132AF0
     };
 
