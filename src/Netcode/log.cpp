@@ -191,8 +191,30 @@ void log_crash_drain() {
     }
 }
 
+// Counters and samples that repeat all through a match. A player's log leaves
+// them out; SQUIROLL_STATS=1 (test runs) or SQUIROLL_TRACE=1 keeps them. A line
+// with "!!" reports a problem and is always kept.
+static bool is_routine(const char* format) {
+    static const bool keep_all = []{
+        char b[4];
+        return log_trace_on() || (GetEnvironmentVariableA("SQUIROLL_STATS", b, sizeof b) && b[0] == '1');
+    }();
+    if (keep_all || format[0] != '[') return false;
+    static const char* const tags[] = {
+        "ic]", "bppeak]", "netstat]", "hb]", "churn]", "isucnt]", "wwcost]", "dynvb]", "adv]", "addin]",
+        "sqfun]", "vhb]", "perf]", "grpconn]", "mirrorpool]", "eftfreer]", "icanom]", "bC]", "vbheal]",
+        "bp]", "draweff]", "rrdisp]", "objmap]", "sigchain]", "evorder]", "r2diag]", "haspend]", "sqstruct]",
+        "bpprobe]", "addrmap]", "addrmap2]", "wwrange]",
+        "snapshot_ring] dirty/cap",
+    };
+    for (const char* tag : tags)
+        if (!strncmp(format + 1, tag, strlen(tag))) return strstr(format, "!!") == nullptr;
+    return false;
+}
+
 // Format on the calling thread (stack buffer), publish to the lock-free ring.
 static void emit_va(const char* format, va_list va) {
+    if (is_routine(format)) return;
     char buf[LINE_MAX];
     int n = vsnprintf(buf, sizeof(buf), format, va);
     if (n < 0) return;
