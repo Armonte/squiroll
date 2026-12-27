@@ -64,18 +64,14 @@ struct Peer {
     std::vector<uint32_t> history;
     uint16_t held = 0;
 };
-static int g_bad = 0, g_depths[32], g_skipped = 0, g_saved = 0;
+static bool g_do_early = true;
+static int g_early = 0, g_bad = 0, g_depths[32], g_skipped = 0, g_saved = 0;
 
 static void fail(unsigned seed, const char* what, int a, int b) {
     if (++g_bad <= 5) printf("seed %u: %s (%d, %d)\n", seed, what, a, b);
 }
 
-static void tick(Peer& p, unsigned seed) {
-    if (rnd() < 0.15) p.held = (uint16_t)(g_rng() & 0xFFF);
-    gekko_add_local_input(p.s, p.local, &p.held);
-    int n = 0;
-    gekko_session_events(p.s, &n);
-    GekkoGameEvent** ev = gekko_update_session(p.s, &n);
+static void handle(Peer& p, unsigned seed, GekkoGameEvent** ev, int n) {
     int resim = 0;
     for (int i = 0; i < n; ++i) {
         GekkoGameEvent& e = *ev[i];
@@ -106,8 +102,27 @@ static void tick(Peer& p, unsigned seed) {
     ++g_depths[resim < 31 ? resim : 31];
 }
 
+static void tick(Peer& p, unsigned seed) {
+    if (rnd() < 0.15) p.held = (uint16_t)(g_rng() & 0xFFF);
+    gekko_add_local_input(p.s, p.local, &p.held);
+    int n = 0;
+    gekko_session_events(p.s, &n);
+    GekkoGameEvent** ev = gekko_update_session(p.s, &n);
+    handle(p, seed, ev, n);
+}
+
+// Rollbacks done while waiting for the next frame.
+static void early(Peer& p, unsigned seed) {
+    int n = 0;
+    GekkoGameEvent** ev = gekko_correct_past(p.s, (int)(rnd() * 10), &n);
+    const int at = p.st.frame;
+    if (n) { handle(p, seed, ev, n); ++g_early; }
+    if (p.st.frame != at) fail(seed, "an early rollback moved the match", at, p.st.frame);
+}
+
 int main(int argc, char** argv) {
     const unsigned matches = argc > 1 ? atoi(argv[1]) : 400, sparse = argc > 2 ? atoi(argv[2]) : 1;
+    g_do_early = argc <= 3 || atoi(argv[3]) != 0;
     long frames = 0;
     for (unsigned seed = 1; seed <= matches; ++seed) {
         g_rng.seed(seed);
@@ -137,6 +152,7 @@ int main(int argc, char** argv) {
                 g_self = i;
                 tick(p[i], seed);
                 if (rnd() < 0.02) tick(p[i], seed);  // a catch-up frame
+                while (g_do_early && rnd() < 0.6) { g_now_us += 1000; early(p[i], seed); }
             }
         }
         const int last = (p[0].st.frame < p[1].st.frame ? p[0].st.frame : p[1].st.frame) - 30;
@@ -146,7 +162,7 @@ int main(int argc, char** argv) {
         frames += last;
         for (int i = 0; i < 2; ++i) { g_self = i; gekko_destroy(&p[i].s); }
     }
-    printf("%u matches, %ld frames, %d saves kept, %d left out, failures: %d\nrollback depths:", matches, frames, g_saved, g_skipped, g_bad);
+    printf("%u matches, %ld frames, %d saves kept, %d left out, %d early, failures: %d\nrollback depths:", matches, frames, g_saved, g_skipped, g_early, g_bad);
     for (int d = 1; d < 32; ++d) if (g_depths[d]) printf(" %d:%d", d, g_depths[d]);
     printf("\n");
     return g_bad != 0;

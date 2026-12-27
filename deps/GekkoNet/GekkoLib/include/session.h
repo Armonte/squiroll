@@ -21,6 +21,7 @@ struct GekkoSession {
     virtual void AddLocalInput(i32 player, void* input) = 0;
     virtual GekkoGameEvent** UpdateSession(i32* count) = 0;
     virtual GekkoSessionEvent** Events(i32* count) = 0;
+    virtual GekkoGameEvent** CorrectPast(i32 max_frames, i32* count) { (void)max_frames; *count = 0; return nullptr; }
     virtual f32 FramesAhead() = 0;
     virtual void NetworkStats(i32 player, GekkoNetworkStats* stats) = 0;
     virtual void NetworkPoll() = 0;
@@ -42,6 +43,7 @@ namespace Gekko {
 
         void SetRunahead(u8 runahead) override;
         bool SetPredictionWindow(u8 window) override;
+        GekkoGameEvent** CorrectPast(i32 max_frames, i32* count) override;
 
         void SetNetAdapter(GekkoNetAdapter* adapter) override;
 

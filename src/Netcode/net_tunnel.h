@@ -36,6 +36,9 @@ void note_peer(SOCKET sock, const sockaddr* addr, int addr_len, bool is_parent);
 // from the opponent of the open tunnel is dropped.
 void receive(const sockaddr* from, int from_len, const uint8_t* data, size_t size);
 
+// Set whenever receive() has taken a packet.
+HANDLE arrival_event();
+
 // Any thread: the game is closing this socket.
 void socket_closed(SOCKET sock);
 

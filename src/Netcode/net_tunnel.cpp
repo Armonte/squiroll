@@ -136,6 +136,11 @@ void note_peer(SOCKET sock, const sockaddr* addr, int addr_len, bool is_parent) 
     ep.seen_ms = GetTickCount();
 }
 
+HANDLE arrival_event() {
+    static const HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return e;
+}
+
 void receive(const sockaddr* from, int from_len, const uint8_t* data, size_t size) {
     Lock lock;
     if (!g_open) return;   // the opponent armed first; GekkoNet will retry
@@ -154,6 +159,7 @@ void receive(const sockaddr* from, int from_len, const uint8_t* data, size_t siz
     slot.size = (uint16_t)(size - HEADER_SIZE);
     memcpy(slot.data, data + HEADER_SIZE, slot.size);
     ++g_count;
+    SetEvent(arrival_event());
 }
 
 void socket_closed(SOCKET sock) {

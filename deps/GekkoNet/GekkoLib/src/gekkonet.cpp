@@ -79,6 +79,11 @@ GekkoGameEvent** gekko_update_session(GekkoSession* session, int* count)
     return session->UpdateSession(count);
 }
 
+GekkoGameEvent** gekko_correct_past(GekkoSession* session, int max_frames, int* count)
+{
+    return session->CorrectPast(max_frames, count);
+}
+
 GekkoSessionEvent** gekko_session_events(GekkoSession* session, int* count)
 {
     return session->Events(count);

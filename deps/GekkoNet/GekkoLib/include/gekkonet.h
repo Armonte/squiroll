@@ -218,6 +218,11 @@ GEKKONET_API void gekko_add_local_input(GekkoSession* session, int player, void*
 
 GEKKONET_API GekkoGameEvent** gekko_update_session(GekkoSession* session, int* count);
 
+// [squiroll] Between two updates: take in what has arrived, and if it calls for a
+// rollback of at most max_frames, return its load/advance/save events (handle them
+// like gekko_update_session's). The session stays on its frame.
+GEKKONET_API GekkoGameEvent** gekko_correct_past(GekkoSession* session, int max_frames, int* count);
+
 GEKKONET_API GekkoSessionEvent** gekko_session_events(GekkoSession* session, int* count);
 
 GEKKONET_API float gekko_frames_ahead(GekkoSession* session);

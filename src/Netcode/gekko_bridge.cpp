@@ -4944,6 +4944,337 @@ bool catch_up_due(uint32_t tick_us) {
     return true;
 }
 
+// Loads, advances and saves as GekkoNet asks. True if the game moved.
+static bool run_game_events(GekkoGameEvent** uevents, int count) {
+    bool advanced = false;
+    for (int i = 0; i < count; ++i) {
+        GekkoGameEvent* e = uevents[i];
+        switch (e->type) {
+            case GekkoSaveEvent: {
+                if (!g_session_started) {
+                    // Pre-vs.Initialize: ::battle exists as a blank
+                    // global table (state=0, teams=[null,null]) from
+                    // early boot. Capturing it would let gekko later
+                    // Load that blank state over the real battle. Write
+                    // an empty save so the matching Load is a no-op.
+                    *e->data.save.state_len = 0;
+                    *e->data.save.checksum = 0;
+                    break;
+                }
+                uint32_t cs = 0;
+                LARGE_INTEGER _ts0; QueryPerformanceCounter(&_ts0);
+                uint32_t n = save_state_to_buf(
+                    e->data.save.state,
+                    /*cap=*/ gekko_state_size(),   // must match GekkoConfig::state_size
+                    &cs,
+                    (uint32_t)e->data.save.frame,
+                    e->data.save.skip && !g_solo && !selftest_on() && !snapshot_ring::diag_on()
+                );
+                LARGE_INTEGER _ts1; QueryPerformanceCounter(&_ts1);
+                g_perf_save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
+                g_frame_work.save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
+                if (!e->data.save.skip) ++g_frame_work.saves;
+                ++g_perf_nsave;
+                *e->data.save.state_len = n;
+                *e->data.save.checksum = cs;
+                // Determinism probe: the same gekko frame is saved once
+                // forward and again on each rollback re-sim. cs is the
+                // value-based (address-independent) checksum — if a frame
+                // logs two different cs values, its re-sim diverged from
+                // the forward sim (the rollback restore is incomplete /
+                // the sim is non-deterministic).
+                {
+                    static int save_trace = 240;
+                    if (save_trace > 0) {
+                        --save_trace;
+                        // blobcs = checksum of the WHOLE blob as handed to
+                        // gekko. The matching [load] logs the same for the
+                        // blob gekko hands back — if they differ for a
+                        // frame, gekko's state buffer was clobbered.
+                        uint32_t blobcs =
+                            fletcher32((const uint8_t*)e->data.save.state, n);
+                        // Cross-peer localiser: battle `count` (engine frame)
+                        // tells us if both peers snapshot a gekko frame at the
+                        // SAME battle frame (rules the arm-timing drift in/out);
+                        // sq/bt/sb sub-checksums say WHICH component diverged.
+                        int bcount = -1; read_battle_int(_SC("count"), &bcount);
+                        uint32_t s_sq = 0, s_bt = 0, s_sb = 0;
+                        snapshot_ring::last_subchecksums(&s_sq, &s_bt, &s_sb);
+                        if (log_trace_on()) log_printf("[save] f=%d bcount=%d cs=0x%08x len=%u "
+                                   "blobcs=0x%08x sq=0x%08x bt=0x%08x sb=0x%08x\n",
+                                   (int)e->data.save.frame, bcount, cs, n, blobcs,
+                                   s_sq, s_bt, s_sb);
+                    }
+                }
+                // Dump the Squirrel blob for two specific frames to
+                // per-peer text files: frame 0 (pre-divergence baseline)
+                // and frame 90 (well past where DESYNC first fires ~f20).
+                // `diff sq_blob_p0_f90.txt sq_blob_p1_f90.txt` then shows
+                // exactly which actor field diverged across peers.
+                {
+                    // Dump every save of DUMP_FRAME to its own numbered
+                    // file — the WHOLE blob (header + actor records +
+                    // Squirrel). The SAME peer saves a frame multiple
+                    // times (speculative, then post-rollback re-sims).
+                    // With identical inputs those MUST be byte-identical;
+                    // diffing _s0 vs _s1 shows exactly which section (and
+                    // offset) the sim mutated that save/load did NOT
+                    // restore — i.e. the missing piece of the snapshot.
+                    // Set to the frame run_solo.sh reports the DESYNC at.
+                    static const int DUMP_LO = 2, DUMP_HI = 9;
+                    int fr = e->data.save.frame;
+                    if (fr >= DUMP_LO && fr <= DUMP_HI && snapshot_ring::diag_on()) {
+                        static int dump_cnt[DUMP_HI - DUMP_LO + 1] = {0};
+                        int* dc = &dump_cnt[fr - DUMP_LO];
+                        if (*dc < 10) {
+                            char path[128];
+                            snprintf(path, sizeof(path),
+                                     "sq_blob_p%u_f%d_s%d.bin",
+                                     (unsigned)g_local_idx, fr, *dc);
+                            FILE* f = fopen(path, "wb");
+                            if (f) {
+                                fwrite(e->data.save.state, 1, n, f);
+                                fclose(f);
+                                log_printf("[gekko_bridge] Save frame=%d #%d "
+                                           "len=%u cs=0x%08x\n", fr, *dc, n, cs);
+                            }
+                            ++*dc;
+                        }
+                    }
+                }
+                // TRACE: correlate gekko frame ↔ engine `count` so we
+                // can see where the off-by-one between speculative and
+                // re-sim saves enters.
+                if (g_evt_trace > 0) {
+                    --g_evt_trace;
+                    const SaveHeader* sh = (const SaveHeader*)e->data.save.state;
+                    log_printf("[trace] SAVE gframe=%d count=%d cs=0x%08x rand=0x%08x\n",
+                               e->data.save.frame,
+                               blob_extract_count((const uint8_t*)e->data.save.state, n),
+                               cs, (n >= sizeof(SaveHeader)) ? sh->rand_state : 0);
+                }
+                break;
+            }
+            case GekkoLoadEvent: {
+                if (g_evt_trace > 0) {
+                    --g_evt_trace;
+                    const SaveHeader* sh = (const SaveHeader*)e->data.load.state;
+                    log_printf("[trace] LOAD gframe=%d count=%d len=%u rand=0x%08x\n",
+                               e->data.load.frame,
+                               blob_extract_count((const uint8_t*)e->data.load.state,
+                                                  e->data.load.state_len),
+                               e->data.load.state_len,
+                               (e->data.load.state_len >= sizeof(SaveHeader)) ? sh->rand_state : 0);
+                }
+                {
+                    static int load_trace = 120;
+                    if (load_trace > 0) {
+                        --load_trace;
+                        uint32_t blobcs = fletcher32(
+                            (const uint8_t*)e->data.load.state,
+                            e->data.load.state_len);
+                        if (log_trace_on()) log_printf("[load] f=%d len=%u blobcs=0x%08x\n",
+                                   (int)e->data.load.frame,
+                                   e->data.load.state_len, blobcs);
+                    }
+                }
+                // Re-force the rebound reader IMMEDIATELY after restore —
+                // the arena restore reverts InputGlobal+188 to the network-
+                // gated reader, and any input pump firing between this load
+                // and the next advance-top force would run the wrong reader.
+                if (g_reader_fab && g_reader_fix_obj)
+                    *(void**)(g_reader_fix_obj + 188) = (void*)g_reader_fab;
+                if (g_reader_fab2 && g_reader_fix_obj2)
+                    *(void**)(g_reader_fix_obj2 + 188) = (void*)g_reader_fab2;
+                for (int oi2 = 0; oi2 < 2; ++oi2)
+                    if (g_rdr_e4[oi2]) {
+                        g_rdr_e4[oi2][0] = (void*)g_tap_vt;
+                        g_rdr_e4[oi2][1] = g_rdr_e4_dev[oi2];
+                    }
+                // [igx] post-restore counter value — pairs with PRE/POST-run
+                // probes on the subsequent rb=1 advances.
+                if (!g_solo && g_ig_probe)
+                    if (log_trace_on()) log_printf("[igx] LOAD f=%d p0(x=%d y=%d b1=%d b2=%d b3=%d) p1(x=%d y=%d b1=%d)\n",
+                               (int)e->data.load.frame, g_ig_probe[1],
+                               g_ig_probe[2], g_ig_probe[3],
+                               g_ig_probe[4], g_ig_probe[5],
+                               g_ig_probe2 ? g_ig_probe2[1] : -1,
+                               g_ig_probe2 ? g_ig_probe2[2] : -1,
+                               g_ig_probe2 ? g_ig_probe2[3] : -1);
+                g_last_load_frame = (int)e->data.load.frame;  // rollback target
+                {
+                    LARGE_INTEGER _tl0; QueryPerformanceCounter(&_tl0);
+                    if (e->data.load.state_len >= sizeof(SaveHeader) &&
+                        ((const SaveHeader*)e->data.load.state)->frame != (uint32_t)e->data.load.frame) {
+                        log_printf("[gekko_bridge] !! load of f=%d got the save of f=%u\n",
+                                   e->data.load.frame, ((const SaveHeader*)e->data.load.state)->frame);
+                        snapshot_ring::set_failed();
+                    }
+                    load_state_from_buf(e->data.load.state,
+                                        e->data.load.state_len);
+                    LARGE_INTEGER _tl1; QueryPerformanceCounter(&_tl1);
+                    g_perf_load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
+                    g_frame_work.load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
+                    ++g_frame_work.loads;
+                    ++g_perf_nload;
+                }
+                break;
+            }
+            case GekkoAdvanceEvent: {
+                const uint16_t* inputs = (const uint16_t*)e->data.adv.inputs;
+                forced_inputs[0] = inputs[0];
+                forced_inputs[1] = inputs[1];
+                forced_inputs_active = true;
+                static int adv_trace = 60;
+                bool at = adv_trace > 0;
+                if (at) {
+                    --adv_trace;
+                    log_printf("[adv] >>> frame=%d rb=%d p0=0x%04x p1=0x%04x\n",
+                               e->data.adv.frame, (int)e->data.adv.rolling_back,
+                               inputs[0], inputs[1]);
+                }
+                g_trace_frame = (int)e->data.adv.frame;
+                g_trace_rb    = (int)e->data.adv.rolling_back;
+                g_trace_depth = (g_trace_rb && g_last_load_frame >= 0)
+                                  ? ((int)e->data.adv.frame - g_last_load_frame) : 0;
+                log_state_fingerprint((int)e->data.adv.frame,
+                                      (int)e->data.adv.rolling_back, "adv-top");
+                if (rb_diag_enabled()) {
+                    battle_pools::log_fingerprint("adv-top");
+                    // NB: adv-top diff_locate disabled. Post-advance
+                    // diff_locate (below, after the advance completes)
+                    // shares the same slot[frame%RING] storage, and a
+                    // pre-advance call's slot value is overwritten by the
+                    // post-advance call for the same frame — so a re-sim
+                    // adv-top compare would diff PRE-advance current
+                    // against POST-advance saved, producing a false
+                    // positive on every frame. Keep just the post-advance
+                    // diff — that's the one that catches \"advance()
+                    // produced different output\" anyway.
+                    //
+                    // battle_pools::diff_locate(
+                    //     (int)e->data.adv.frame,
+                    //     (int)e->data.adv.rolling_back);
+                }
+                LARGE_INTEGER _ta0; QueryPerformanceCounter(&_ta0);
+                advance_one_frame();
+                free_guard::scan("advance");
+                // FINDING: the forward runs the particle draws (Ew_tEftParticle
+                // vtable[19] @0x10db30) but the headless re-sim never draws (verified:
+                // [draweff] is rb=0 only). Those draws run SQVM scripts whose
+                // sim-referenced boost::signals2 connections then diverge. Replaying via
+                // render_one_frame() here is WRONG — the effect draws are NOT in
+                // render_one_frame (calling it made cpp 24->37, eng broke). The draws
+                // are a SEPARATE sTask DRAW iteration (vtable[19]; StepLayerMember
+                // dispatches vtable[8]=update, not the draw). Correct replay/exclusion
+                // must target that draw iteration (and gate the GPU off).
+                LARGE_INTEGER _ta1; QueryPerformanceCounter(&_ta1);
+                g_perf_adv += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
+                g_frame_work.advance += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
+                ++g_frame_work.advances;
+                if (++g_perf_nadv >= 240) {
+                    LARGE_INTEGER _fr; QueryPerformanceFrequency(&_fr);
+                    uint64_t hz = (uint64_t)_fr.QuadPart;
+                    auto _us = [&](uint64_t t, uint32_t k) -> uint32_t {
+                        return k ? (uint32_t)(t * 1000000ull / hz / k) : 0;
+                    };
+                    log_printf("[perf] per-call us: advance=%u  save=%u "
+                               "(sblob=%u cap=%u)  load=%u  [nsave=%u nload=%u]\n",
+                               _us(g_perf_adv, g_perf_nadv),
+                               _us(g_perf_save, g_perf_nsave),
+                               _us(g_perf_sblob, g_perf_nsave),
+                               _us(g_perf_cap, g_perf_nsave),
+                               _us(g_perf_load, g_perf_nload),
+                               g_perf_nsave, g_perf_nload);
+                    log_printf("[perf-adv] us/advance: run=%u act=%u inp=%u (of %u)\n",
+                               _us(g_perf_run, g_perf_nadv),
+                               _us(g_perf_act, g_perf_nadv),
+                               _us(g_perf_inp, g_perf_nadv),
+                               _us(g_perf_adv, g_perf_nadv));
+                    g_perf_save = g_perf_load = g_perf_adv = 0;
+                    g_perf_run = g_perf_act = g_perf_inp = 0;
+                    g_perf_sblob = g_perf_cap = 0;
+                    g_perf_nsave = g_perf_nload = g_perf_nadv = 0;
+                }
+                if (at) log_printf("[adv] <<< frame=%d done\n", e->data.adv.frame);
+                forced_inputs_active = false;
+                advanced = true;
+                if (g_evt_trace > 0) {
+                    --g_evt_trace;
+                    log_printf("[trace] ADV  gframe=%d rb=%d p0=0x%04x p1=0x%04x\n",
+                               e->data.adv.frame, (int)e->data.adv.rolling_back,
+                               inputs[0], inputs[1]);
+                }
+                g_wd_last_adv_frame = e->data.adv.frame;
+                g_wd_last_adv_rb    = (int)e->data.adv.rolling_back;
+                if (e->data.adv.rolling_back) ++g_wd_adv_rb_n; else ++g_wd_adv_fwd_n;
+                // Log only rollback resims + an occasional heartbeat.
+                if (e->data.adv.rolling_back) {
+                    static uint32_t rb_log = 0;
+                    if ((rb_log++ % 300) == 0) {
+                        log_printf("[gekko_bridge] Advance frame=%d p0=0x%04x p1=0x%04x ROLLBACK (rb_so_far=%u)\n",
+                                   e->data.adv.frame, inputs[0], inputs[1], rb_log);
+                    }
+                } else if ((e->data.adv.frame % 300) == 0) {
+                    log_printf("[gekko_bridge] heartbeat frame=%d p0=0x%04x p1=0x%04x\n",
+                               e->data.adv.frame, inputs[0], inputs[1]);
+                }
+                break;
+            }
+            default:
+                log_printf("[gekko_bridge] unknown GekkoGameEvent type=%d\n", e->type);
+                break;
+        }
+    }
+    return advanced;
+}
+
+// What a rollback costs on this machine lately.
+static float g_load_cost_us = 2000, g_frame_cost_us = 1500;
+
+static void learn_rollback_cost(const FrameWork& before) {
+    const FrameWork& w = g_frame_work;
+    const uint32_t n = w.advances - before.advances;
+    if (w.loads == before.loads || !n) return;
+    static const float us = []{ LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1e6f / (float)f.QuadPart; }();
+    const auto learn = [](float& cost, float now) { cost += (now - cost) * 0.2f; };
+    learn(g_load_cost_us, (float)(w.load - before.load) * us);
+    learn(g_frame_cost_us, (float)(w.save - before.save + w.advance - before.advance) * us / (float)n);
+}
+
+// How many ms such a rollback may run into the next frame. SQUIROLL_EARLY=0
+// leaves them all to the next frame.
+static int early_overrun_ms() {
+    static const int ms = env_int("SQUIROLL_EARLY", 12);
+    return ms;
+}
+
+bool can_correct_early() {
+    return early_overrun_ms() > 0 && !g_solo && g_active && g_session && g_session_started && !g_draining &&
+           !g_lockstep_req && !g_in_lockstep && g_runahead == 0 && !snapshot_ring::failed();
+}
+
+bool network_is_simulated() { return g_net_delay || g_net_jitter || g_net_loss; }
+
+bool correct_early(uint32_t left_us) {
+    if (!can_correct_early()) return false;
+    // It may run into the next frame: starting now still shows that frame sooner
+    // than starting then, and the frame loop makes up the time after it.
+    const float frames = ((float)left_us + 1000.0f * early_overrun_ms() - g_load_cost_us) / g_frame_cost_us;
+    int count = 0;
+    GekkoGameEvent** events = gekko_correct_past(g_session, frames > 0 ? (int)frames : 0, &count);
+    if (!count) return false;
+    const FrameWork before = g_frame_work;
+    run_game_events(events, count);
+    learn_rollback_cost(before);
+    ++g_frame_work.early;
+    static uint32_t total = 0;
+    if (++total % 50 == 0)
+        log_printf("[early] %u rollbacks done between frames (load %u us, %u us per frame)\n",
+                   total, (unsigned)g_load_cost_us, (unsigned)g_frame_cost_us);
+    return true;
+}
+
 bool tick(bool extra) {
     if (!g_active) return false;
 
@@ -5361,286 +5692,9 @@ bool tick(bool extra) {
         if (want) gpu_sync_idle();
     }
 
-    bool advanced = false;
-    for (int i = 0; i < count; ++i) {
-        GekkoGameEvent* e = uevents[i];
-        switch (e->type) {
-            case GekkoSaveEvent: {
-                if (!g_session_started) {
-                    // Pre-vs.Initialize: ::battle exists as a blank
-                    // global table (state=0, teams=[null,null]) from
-                    // early boot. Capturing it would let gekko later
-                    // Load that blank state over the real battle. Write
-                    // an empty save so the matching Load is a no-op.
-                    *e->data.save.state_len = 0;
-                    *e->data.save.checksum = 0;
-                    break;
-                }
-                uint32_t cs = 0;
-                LARGE_INTEGER _ts0; QueryPerformanceCounter(&_ts0);
-                uint32_t n = save_state_to_buf(
-                    e->data.save.state,
-                    /*cap=*/ gekko_state_size(),   // must match GekkoConfig::state_size
-                    &cs,
-                    (uint32_t)e->data.save.frame,
-                    e->data.save.skip && !g_solo && !selftest_on() && !snapshot_ring::diag_on()
-                );
-                LARGE_INTEGER _ts1; QueryPerformanceCounter(&_ts1);
-                g_perf_save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
-                g_frame_work.save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
-                if (!e->data.save.skip) ++g_frame_work.saves;
-                ++g_perf_nsave;
-                *e->data.save.state_len = n;
-                *e->data.save.checksum = cs;
-                // Determinism probe: the same gekko frame is saved once
-                // forward and again on each rollback re-sim. cs is the
-                // value-based (address-independent) checksum — if a frame
-                // logs two different cs values, its re-sim diverged from
-                // the forward sim (the rollback restore is incomplete /
-                // the sim is non-deterministic).
-                {
-                    static int save_trace = 240;
-                    if (save_trace > 0) {
-                        --save_trace;
-                        // blobcs = checksum of the WHOLE blob as handed to
-                        // gekko. The matching [load] logs the same for the
-                        // blob gekko hands back — if they differ for a
-                        // frame, gekko's state buffer was clobbered.
-                        uint32_t blobcs =
-                            fletcher32((const uint8_t*)e->data.save.state, n);
-                        // Cross-peer localiser: battle `count` (engine frame)
-                        // tells us if both peers snapshot a gekko frame at the
-                        // SAME battle frame (rules the arm-timing drift in/out);
-                        // sq/bt/sb sub-checksums say WHICH component diverged.
-                        int bcount = -1; read_battle_int(_SC("count"), &bcount);
-                        uint32_t s_sq = 0, s_bt = 0, s_sb = 0;
-                        snapshot_ring::last_subchecksums(&s_sq, &s_bt, &s_sb);
-                        if (log_trace_on()) log_printf("[save] f=%d bcount=%d cs=0x%08x len=%u "
-                                   "blobcs=0x%08x sq=0x%08x bt=0x%08x sb=0x%08x\n",
-                                   (int)e->data.save.frame, bcount, cs, n, blobcs,
-                                   s_sq, s_bt, s_sb);
-                    }
-                }
-                // Dump the Squirrel blob for two specific frames to
-                // per-peer text files: frame 0 (pre-divergence baseline)
-                // and frame 90 (well past where DESYNC first fires ~f20).
-                // `diff sq_blob_p0_f90.txt sq_blob_p1_f90.txt` then shows
-                // exactly which actor field diverged across peers.
-                {
-                    // Dump every save of DUMP_FRAME to its own numbered
-                    // file — the WHOLE blob (header + actor records +
-                    // Squirrel). The SAME peer saves a frame multiple
-                    // times (speculative, then post-rollback re-sims).
-                    // With identical inputs those MUST be byte-identical;
-                    // diffing _s0 vs _s1 shows exactly which section (and
-                    // offset) the sim mutated that save/load did NOT
-                    // restore — i.e. the missing piece of the snapshot.
-                    // Set to the frame run_solo.sh reports the DESYNC at.
-                    static const int DUMP_LO = 2, DUMP_HI = 9;
-                    int fr = e->data.save.frame;
-                    if (fr >= DUMP_LO && fr <= DUMP_HI && snapshot_ring::diag_on()) {
-                        static int dump_cnt[DUMP_HI - DUMP_LO + 1] = {0};
-                        int* dc = &dump_cnt[fr - DUMP_LO];
-                        if (*dc < 10) {
-                            char path[128];
-                            snprintf(path, sizeof(path),
-                                     "sq_blob_p%u_f%d_s%d.bin",
-                                     (unsigned)g_local_idx, fr, *dc);
-                            FILE* f = fopen(path, "wb");
-                            if (f) {
-                                fwrite(e->data.save.state, 1, n, f);
-                                fclose(f);
-                                log_printf("[gekko_bridge] Save frame=%d #%d "
-                                           "len=%u cs=0x%08x\n", fr, *dc, n, cs);
-                            }
-                            ++*dc;
-                        }
-                    }
-                }
-                // TRACE: correlate gekko frame ↔ engine `count` so we
-                // can see where the off-by-one between speculative and
-                // re-sim saves enters.
-                if (g_evt_trace > 0) {
-                    --g_evt_trace;
-                    const SaveHeader* sh = (const SaveHeader*)e->data.save.state;
-                    log_printf("[trace] SAVE gframe=%d count=%d cs=0x%08x rand=0x%08x\n",
-                               e->data.save.frame,
-                               blob_extract_count((const uint8_t*)e->data.save.state, n),
-                               cs, (n >= sizeof(SaveHeader)) ? sh->rand_state : 0);
-                }
-                break;
-            }
-            case GekkoLoadEvent: {
-                if (g_evt_trace > 0) {
-                    --g_evt_trace;
-                    const SaveHeader* sh = (const SaveHeader*)e->data.load.state;
-                    log_printf("[trace] LOAD gframe=%d count=%d len=%u rand=0x%08x\n",
-                               e->data.load.frame,
-                               blob_extract_count((const uint8_t*)e->data.load.state,
-                                                  e->data.load.state_len),
-                               e->data.load.state_len,
-                               (e->data.load.state_len >= sizeof(SaveHeader)) ? sh->rand_state : 0);
-                }
-                {
-                    static int load_trace = 120;
-                    if (load_trace > 0) {
-                        --load_trace;
-                        uint32_t blobcs = fletcher32(
-                            (const uint8_t*)e->data.load.state,
-                            e->data.load.state_len);
-                        if (log_trace_on()) log_printf("[load] f=%d len=%u blobcs=0x%08x\n",
-                                   (int)e->data.load.frame,
-                                   e->data.load.state_len, blobcs);
-                    }
-                }
-                // Re-force the rebound reader IMMEDIATELY after restore —
-                // the arena restore reverts InputGlobal+188 to the network-
-                // gated reader, and any input pump firing between this load
-                // and the next advance-top force would run the wrong reader.
-                if (g_reader_fab && g_reader_fix_obj)
-                    *(void**)(g_reader_fix_obj + 188) = (void*)g_reader_fab;
-                if (g_reader_fab2 && g_reader_fix_obj2)
-                    *(void**)(g_reader_fix_obj2 + 188) = (void*)g_reader_fab2;
-                for (int oi2 = 0; oi2 < 2; ++oi2)
-                    if (g_rdr_e4[oi2]) {
-                        g_rdr_e4[oi2][0] = (void*)g_tap_vt;
-                        g_rdr_e4[oi2][1] = g_rdr_e4_dev[oi2];
-                    }
-                // [igx] post-restore counter value — pairs with PRE/POST-run
-                // probes on the subsequent rb=1 advances.
-                if (!g_solo && g_ig_probe)
-                    if (log_trace_on()) log_printf("[igx] LOAD f=%d p0(x=%d y=%d b1=%d b2=%d b3=%d) p1(x=%d y=%d b1=%d)\n",
-                               (int)e->data.load.frame, g_ig_probe[1],
-                               g_ig_probe[2], g_ig_probe[3],
-                               g_ig_probe[4], g_ig_probe[5],
-                               g_ig_probe2 ? g_ig_probe2[1] : -1,
-                               g_ig_probe2 ? g_ig_probe2[2] : -1,
-                               g_ig_probe2 ? g_ig_probe2[3] : -1);
-                g_last_load_frame = (int)e->data.load.frame;  // rollback target
-                {
-                    LARGE_INTEGER _tl0; QueryPerformanceCounter(&_tl0);
-                    if (e->data.load.state_len >= sizeof(SaveHeader) &&
-                        ((const SaveHeader*)e->data.load.state)->frame != (uint32_t)e->data.load.frame) {
-                        log_printf("[gekko_bridge] !! load of f=%d got the save of f=%u\n",
-                                   e->data.load.frame, ((const SaveHeader*)e->data.load.state)->frame);
-                        snapshot_ring::set_failed();
-                    }
-                    load_state_from_buf(e->data.load.state,
-                                        e->data.load.state_len);
-                    LARGE_INTEGER _tl1; QueryPerformanceCounter(&_tl1);
-                    g_perf_load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
-                    g_frame_work.load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
-                    ++g_frame_work.loads;
-                    ++g_perf_nload;
-                }
-                break;
-            }
-            case GekkoAdvanceEvent: {
-                const uint16_t* inputs = (const uint16_t*)e->data.adv.inputs;
-                forced_inputs[0] = inputs[0];
-                forced_inputs[1] = inputs[1];
-                forced_inputs_active = true;
-                static int adv_trace = 60;
-                bool at = adv_trace > 0;
-                if (at) {
-                    --adv_trace;
-                    log_printf("[adv] >>> frame=%d rb=%d p0=0x%04x p1=0x%04x\n",
-                               e->data.adv.frame, (int)e->data.adv.rolling_back,
-                               inputs[0], inputs[1]);
-                }
-                g_trace_frame = (int)e->data.adv.frame;
-                g_trace_rb    = (int)e->data.adv.rolling_back;
-                g_trace_depth = (g_trace_rb && g_last_load_frame >= 0)
-                                  ? ((int)e->data.adv.frame - g_last_load_frame) : 0;
-                log_state_fingerprint((int)e->data.adv.frame,
-                                      (int)e->data.adv.rolling_back, "adv-top");
-                if (rb_diag_enabled()) {
-                    battle_pools::log_fingerprint("adv-top");
-                    // NB: adv-top diff_locate disabled. Post-advance
-                    // diff_locate (below, after the advance completes)
-                    // shares the same slot[frame%RING] storage, and a
-                    // pre-advance call's slot value is overwritten by the
-                    // post-advance call for the same frame — so a re-sim
-                    // adv-top compare would diff PRE-advance current
-                    // against POST-advance saved, producing a false
-                    // positive on every frame. Keep just the post-advance
-                    // diff — that's the one that catches \"advance()
-                    // produced different output\" anyway.
-                    //
-                    // battle_pools::diff_locate(
-                    //     (int)e->data.adv.frame,
-                    //     (int)e->data.adv.rolling_back);
-                }
-                LARGE_INTEGER _ta0; QueryPerformanceCounter(&_ta0);
-                advance_one_frame();
-                free_guard::scan("advance");
-                // FINDING: the forward runs the particle draws (Ew_tEftParticle
-                // vtable[19] @0x10db30) but the headless re-sim never draws (verified:
-                // [draweff] is rb=0 only). Those draws run SQVM scripts whose
-                // sim-referenced boost::signals2 connections then diverge. Replaying via
-                // render_one_frame() here is WRONG — the effect draws are NOT in
-                // render_one_frame (calling it made cpp 24->37, eng broke). The draws
-                // are a SEPARATE sTask DRAW iteration (vtable[19]; StepLayerMember
-                // dispatches vtable[8]=update, not the draw). Correct replay/exclusion
-                // must target that draw iteration (and gate the GPU off).
-                LARGE_INTEGER _ta1; QueryPerformanceCounter(&_ta1);
-                g_perf_adv += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
-                g_frame_work.advance += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
-                ++g_frame_work.advances;
-                if (++g_perf_nadv >= 240) {
-                    LARGE_INTEGER _fr; QueryPerformanceFrequency(&_fr);
-                    uint64_t hz = (uint64_t)_fr.QuadPart;
-                    auto _us = [&](uint64_t t, uint32_t k) -> uint32_t {
-                        return k ? (uint32_t)(t * 1000000ull / hz / k) : 0;
-                    };
-                    log_printf("[perf] per-call us: advance=%u  save=%u "
-                               "(sblob=%u cap=%u)  load=%u  [nsave=%u nload=%u]\n",
-                               _us(g_perf_adv, g_perf_nadv),
-                               _us(g_perf_save, g_perf_nsave),
-                               _us(g_perf_sblob, g_perf_nsave),
-                               _us(g_perf_cap, g_perf_nsave),
-                               _us(g_perf_load, g_perf_nload),
-                               g_perf_nsave, g_perf_nload);
-                    log_printf("[perf-adv] us/advance: run=%u act=%u inp=%u (of %u)\n",
-                               _us(g_perf_run, g_perf_nadv),
-                               _us(g_perf_act, g_perf_nadv),
-                               _us(g_perf_inp, g_perf_nadv),
-                               _us(g_perf_adv, g_perf_nadv));
-                    g_perf_save = g_perf_load = g_perf_adv = 0;
-                    g_perf_run = g_perf_act = g_perf_inp = 0;
-                    g_perf_sblob = g_perf_cap = 0;
-                    g_perf_nsave = g_perf_nload = g_perf_nadv = 0;
-                }
-                if (at) log_printf("[adv] <<< frame=%d done\n", e->data.adv.frame);
-                forced_inputs_active = false;
-                advanced = true;
-                if (g_evt_trace > 0) {
-                    --g_evt_trace;
-                    log_printf("[trace] ADV  gframe=%d rb=%d p0=0x%04x p1=0x%04x\n",
-                               e->data.adv.frame, (int)e->data.adv.rolling_back,
-                               inputs[0], inputs[1]);
-                }
-                g_wd_last_adv_frame = e->data.adv.frame;
-                g_wd_last_adv_rb    = (int)e->data.adv.rolling_back;
-                if (e->data.adv.rolling_back) ++g_wd_adv_rb_n; else ++g_wd_adv_fwd_n;
-                // Log only rollback resims + an occasional heartbeat.
-                if (e->data.adv.rolling_back) {
-                    static uint32_t rb_log = 0;
-                    if ((rb_log++ % 300) == 0) {
-                        log_printf("[gekko_bridge] Advance frame=%d p0=0x%04x p1=0x%04x ROLLBACK (rb_so_far=%u)\n",
-                                   e->data.adv.frame, inputs[0], inputs[1], rb_log);
-                    }
-                } else if ((e->data.adv.frame % 300) == 0) {
-                    log_printf("[gekko_bridge] heartbeat frame=%d p0=0x%04x p1=0x%04x\n",
-                               e->data.adv.frame, inputs[0], inputs[1]);
-                }
-                break;
-            }
-            default:
-                log_printf("[gekko_bridge] unknown GekkoGameEvent type=%d\n", e->type);
-                break;
-        }
-    }
+    const FrameWork before = g_frame_work;
+    const bool advanced = run_game_events(uevents, count);
+    learn_rollback_cost(before);
 
     // Tick the background-thread ScriptAPI exactly ONCE per real frame,
     // here — OUTSIDE the rollback resim. It drives system scripts

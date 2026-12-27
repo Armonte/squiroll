@@ -16,6 +16,7 @@
 #include "render_arena.h"
 #include "hidden_run.h"
 #include "fast_inflate.h"
+#include "net_tunnel.h"
 #include "load_profile.h"
 
 // Superluminal markers for debugging frametime spikes
@@ -112,6 +113,23 @@ uint32_t render_fps()  { return measured_fps; }
 // times per frame).
 uint32_t g_real_frame = 0;
 uint32_t sim_real_frame() { return g_real_frame; }
+
+// How evenly the fight's frames reach the screen: the time between two of them.
+static void note_shown(uint64_t now) {
+    static uint64_t last = 0;
+    static uint32_t frames = 0, over4 = 0, over8 = 0, worst = 0;
+    const uint64_t gap = now - last;
+    last = now;
+    if (gap > qpc_second_frequency / 10) return;   // the first one, or a load
+    ++frames;
+    const uint32_t us = (uint32_t)(gap * 1000000 / qpc_second_frequency);
+    const uint32_t late = us > 16667 ? us - 16667 : 0;
+    over4 += late > 4000;
+    over8 += late > 8000;
+    if (late > worst) worst = late;
+    if (frames % 600) return;
+    log_printf("[pace] %u fight frames shown: %u over 4 ms late, %u over 8 ms, worst %u us\n", frames, over4, over8, worst);
+}
 
 void stdcall better_game_loop() {
     // This is th155's game/simulation thread. Designate it to cpp_arena now
@@ -247,6 +265,7 @@ void stdcall better_game_loop() {
             gekko_bridge::heap_scan_phase("pre-render");
             qpc_render = current_qpc();
             frames_this_sec += window_render();
+            note_shown(current_qpc());
             gekko_bridge::heap_scan_phase("post-render");
         } else if (gekko_bridge::is_active()) {
             // Dual handshake hold: the GekkoGameSession was created at
@@ -302,6 +321,16 @@ void stdcall better_game_loop() {
 
         uint64_t now = current_qpc();
         const uint64_t qpc_work_end = now;
+        const auto us_left = [&] { return now < qpc_target ? (uint32_t)((qpc_target - now) * 1000000 / qpc_second_frequency) : 0u; };
+        while (gekko_bridge::can_correct_early() && us_left() > 2000) {
+            gekko_bridge::correct_early(us_left());
+            now = current_qpc();
+            if (us_left() <= 2000 || time_left <= 0) break;
+            const HANDLE wake[] = { timer.os_handle, net_tunnel::arrival_event() };
+            const DWORD r = WaitForMultipleObjects(2, wake, FALSE, gekko_bridge::network_is_simulated() ? 1 : INFINITE);
+            now = current_qpc();
+            if (r != WAIT_OBJECT_0 + 1 && r != WAIT_TIMEOUT) break;
+        }
         if (now < qpc_target) {
             if (time_left > 0) timer.wait();
             now = current_qpc();
@@ -327,10 +356,10 @@ void stdcall better_game_loop() {
         const fast_inflate::Work iw = fast_inflate::take_work();
         if (now - qpc_start > frame_period + qpc_frame_frequency / 4) {
             const auto us = [](uint64_t t) { return (unsigned)(t * 1000000 / qpc_second_frequency); };
-            log_printf("[slow] frame=%u late=%u us  update=%u (load %ux %u, save %ux %u, advance %ux %u) draw=%u log=%u wait=%u\n",
+            log_printf("[slow] frame=%u late=%u us  update=%u (load %ux %u, save %ux %u, advance %ux %u) draw=%u log=%u wait=%u early=%u\n",
                        (unsigned)g_real_frame, us(now - qpc_start - frame_period), us(qpc_render - qpc_start),
                        fw.loads, us(fw.load), fw.saves, us(fw.save), fw.advances, us(fw.advance),
-                       us(qpc_log - qpc_render), us(qpc_work_end - qpc_log), us(now - qpc_work_end));
+                       us(qpc_log - qpc_render), us(qpc_work_end - qpc_log), us(now - qpc_work_end), fw.early);
             if (iw.calls) log_printf("[slow] unpacked %u files, %u KB, in %u us\n", iw.calls, iw.bytes >> 10, us(iw.ticks));
         }
 

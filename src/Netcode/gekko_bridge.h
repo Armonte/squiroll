@@ -95,7 +95,14 @@ bool tick(bool extra = false);
 bool catch_up_due(uint32_t tick_us);
 
 // What the rollback did since the last take_frame_work(), for late-frame logs.
-struct FrameWork { uint32_t loads, saves, advances; uint64_t load, save, advance; };
+struct FrameWork { uint32_t loads, saves, advances; uint64_t load, save, advance; uint32_t early; };
+
+// While the frame loop waits for the next frame: take in what the opponent sent and
+// do the rollback it calls for now, if it fits in left_us. A deep one then does not
+// have to share a frame with everything else. True if it ran one.
+bool correct_early(uint32_t left_us);
+bool can_correct_early();
+bool network_is_simulated();   // packets come out of the test delay, not off the wire
 FrameWork take_frame_work();
 
 // Inputs pulled by Gekko (set during AdvanceEvent handling, read by

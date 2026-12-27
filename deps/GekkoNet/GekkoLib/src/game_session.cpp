@@ -169,6 +169,29 @@ GekkoGameEvent** Gekko::GameSession::UpdateSession(i32* count)
     return _game_events.Data();
 }
 
+GekkoGameEvent** Gekko::GameSession::CorrectPast(i32 max_frames, i32* count)
+{
+    *count = 0;
+    // Run-ahead frames are rewound by the next update, and before the first save
+    // there is nothing to go back to.
+    if (!_started || _runahead_frames > 0 || _last_saved_frame == GameInput::NULL_FRAME - 1) {
+        return nullptr;
+    }
+
+    Poll();
+
+    const Frame min = _sync.GetMinIncorrectFrame();
+    if (min == GameInput::NULL_FRAME || _sync.GetCurrentFrame() - min > max_frames) {
+        return nullptr;
+    }
+
+    _game_events.Clear();
+    _game_events.Reset();
+    HandleRollback();
+    *count = _game_events.Count();
+    return _game_events.Data();
+}
+
 GekkoSessionEvent** Gekko::GameSession::Events(i32* count)
 {
     *count = (i32)_msg.session_events.GetRecentEvents().size();
