@@ -680,10 +680,22 @@ static int rng_collect(NcRegion* r, int maxn) {
     // it out of the checksum. rng_collect runs on the sim thread (save/restore
     // path), so __readfsdword reads the sim thread's TEB; the address is stable
     // per-match and safely cached with the rest.
+    //
+    // EXACTLY the size the image declares (8 bytes in th155). The loader allocates
+    // the block on the process heap, so one byte more belongs to a neighbor: this
+    // used to restore 256 and every rollback wrote 248 stale bytes over whatever
+    // the D3D driver or DirectSound kept there -> 0xC0000374 some frames later.
     {
-        void** tlsa = (void**)__readfsdword(0x2C);
-        if (tlsa && tlsa[0] && n < maxn && region_ok(tlsa[0], 256))
-            r[n++] = { (uint32_t)(uintptr_t)tlsa[0], 256 };
+        const auto* dos = (const IMAGE_DOS_HEADER*)(uintptr_t)base_address;
+        const auto* nt  = (const IMAGE_NT_HEADERS32*)((uintptr_t)base_address + dos->e_lfanew);
+        const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+        void** slots = (void**)__readfsdword(0x2C);
+        if (dir.VirtualAddress && slots) {
+            const auto* tls = (const IMAGE_TLS_DIRECTORY32*)((uintptr_t)base_address + dir.VirtualAddress);
+            const uint32_t size = tls->EndAddressOfRawData - tls->StartAddressOfRawData + tls->SizeOfZeroFill;
+            void* block = slots[*(const uint32_t*)(uintptr_t)tls->AddressOfIndex];
+            if (block && size && n < maxn) r[n++] = { (uint32_t)(uintptr_t)block, size };
+        }
     }
     // Cache only once the graph is fully built (RNG states resolved) so we don't
     // latch a boot-time list. The always-present .data entries (font pool
