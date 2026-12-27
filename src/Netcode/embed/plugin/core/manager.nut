@@ -147,6 +147,10 @@ Patch("data/system/component/menu_common.nut",function() {
     }
 });
 
+// Before the first plugin: loading one writes its settings here.
+::mkdir("plugin");
+::mkdir("plugin/config");
+
 // Built-in plugins, feel free to comment out if not wanted.
 LoadNativePlugin("squiroll/plugin/frame_data.nut","frame_data");
 LoadNativePlugin("squiroll/plugin/frame_bar.nut","frame_bar");
@@ -155,8 +159,6 @@ LoadNativePlugin("squiroll/plugin/framerate_control.nut","framerate_control");
 //LoadNativePlugin("squiroll/plugin/oki_dummy.nut","oki_dummy");
 LoadNativePlugin("squiroll/plugin/ping_display.nut","ping_display");
 
-::mkdir("plugin");
-::mkdir("plugin/config");
 foreach(file in ::listfiles("plugin")) {
 	if (!file.find(".nut"))continue;
 	local label = ::strip(file.slice(0,file.len()-4));

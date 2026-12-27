@@ -106,7 +106,9 @@ class CFG {
 			buffer += ::format("%s=%s\n",k,v.tostring());
 		}
 
-		::writefile(filepath,buffer);
+		// A folder we may not write to costs saved settings, never the plugin.
+		try { ::writefile(filepath,buffer); }
+		catch (e) { ::print("[plugin cfg] could not save " + filepath + ": " + e + "\n"); }
 	}
 
 	function Set(val,key,sec) {
