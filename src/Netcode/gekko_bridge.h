@@ -87,7 +87,15 @@ bool dual_input_owned();
 // vanilla update_logic via better_game_loop. Post-SessionStarted: takes
 // ownership of the frame counter; every Save/Load/Advance event is
 // processed (gekko's rollback model assumes events are never skipped).
-bool tick();
+// extra: a second tick in the same displayed frame (see catch_up_due).
+bool tick(bool extra = false);
+// True when this peer fell behind and already holds the inputs for its next
+// frames: one extra tick now closes the gap. Ask after each regular tick.
+bool catch_up_due(uint32_t tick_us);
+
+// What the rollback did since the last take_frame_work(), for late-frame logs.
+struct FrameWork { uint32_t loads, saves, advances; uint64_t load, save, advance; };
+FrameWork take_frame_work();
 
 // Inputs pulled by Gekko (set during AdvanceEvent handling, read by
 // the SyncInput_hook override in netcode.cpp).

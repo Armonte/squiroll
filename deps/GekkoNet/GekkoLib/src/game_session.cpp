@@ -482,6 +482,12 @@ void Gekko::GameSession::HandleReceivedInputs()
                     _msg.SendInputAck(handle, i, local_adv);
                 }
             }
+            // Measure our lead at the moment the remote measures its own: when
+            // inputs arrive. Sampled every frame it also grows with network
+            // jitter, and both peers slowed down at once.
+            if (last_added >= last_recv) {
+                remote->adv_history.SetLocalAdvantage((i8)(current_frame - last_added - local_delay));
+            }
         }
     }
 }
@@ -502,11 +508,8 @@ void Gekko::GameSession::SendLocalInputs()
             }
             // Record per-peer advantage snapshot once per actual game frame
             if (frame == current) {
-                const Frame current_frame = GetSessionFrame();
                 for (auto& remote : _msg.remotes) {
                     if (remote->GetStatus() == Connected) {
-                        const i8 local_adv = (i8)(current_frame - _sync.GetLastReceivedFrom(remote->handle) - (Frame)delay);
-                        remote->adv_history.SetLocalAdvantage(local_adv);
                         remote->adv_history.Update(frame);
                     }
                 }

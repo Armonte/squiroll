@@ -169,6 +169,13 @@ void log_flush() {
 // Crash-path drain. On a fatal fault the worker may not run again; best-effort
 // drain whatever is published from the faulting thread. Lock-free (racy with the
 // worker, but the worst case at a crash is a torn tail line — acceptable).
+bool selftest_on() {
+    static const bool on = []{
+        char b[4];
+        return log_trace_on() || (GetEnvironmentVariableA("SQUIROLL_SELFTEST", b, sizeof b) && b[0] == '1');
+    }();
+    return on;
+}
 bool log_trace_on() {
     static int on = -1;
     if (on < 0) {
@@ -204,7 +211,7 @@ static bool is_routine(const char* format) {
         "ic]", "bppeak]", "netstat]", "hb]", "churn]", "isucnt]", "wwcost]", "dynvb]", "adv]", "addin]",
         "sqfun]", "vhb]", "perf]", "grpconn]", "mirrorpool]", "eftfreer]", "icanom]", "bC]", "vbheal]",
         "bp]", "draweff]", "rrdisp]", "objmap]", "sigchain]", "evorder]", "r2diag]", "haspend]", "sqstruct]",
-        "bpprobe]", "addrmap]", "addrmap2]", "wwrange]",
+        "slow]", "stall]", "bpprobe]", "addrmap]", "addrmap2]", "wwrange]",
         "snapshot_ring] dirty/cap",
     };
     for (const char* tag : tags)

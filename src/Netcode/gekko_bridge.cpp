@@ -1241,9 +1241,10 @@ static bool g_arena_rollback = init_arena_rollback();
 static uint32_t gekko_state_size() {
     // Structural bumped to 16MB: bullet_arena's blob is ~7.6MB (physics heap) and
     // rides Trailer 2 for now (Phase C: move it to a selective snapshot_ring
-    // dirty-page path so it isn't blob-copied every frame). Raw stays 1MB
-    // (snapshot_ring owns the real state there).
-    return (g_arena_rollback ? 1u : 16u) * 1024u * 1024u;
+    // dirty-page path so it isn't blob-copied every frame). Raw holds only the
+    // SaveHeader (snapshot_ring owns the state); GekkoNet clears 13 of these
+    // buffers in the frame that arms the session, so keep them small.
+    return g_arena_rollback ? 64u * 1024u : 16u * 1024u * 1024u;
 }
 
 // input-recorder snapshot section (defined after inject_forced_inputs).
@@ -1671,13 +1672,13 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
         // below is the non-snapshot_ring fallback): first section == bp, bytes
         // at smb+4 with the u32 length at smb. Kept per frame for both
         // timelines; desync-abort writes the diverging frame's pair to disk.
-        if (ok) bp_stash(frame, g_trace_rb, smb + 4, *(uint32_t*)smb);
+        if (ok && selftest_on()) bp_stash(frame, g_trace_rb, smb + 4, *(uint32_t*)smb);
         ps_mp  += timed(&battle_pools::boostpool_save);   // Sqrat math boost::pools
         SECBR("post-mp  ");
         uint8_t* eng_sect_start = sp;                       // [len][bytes] for eng
         ps_eng += timed(&engine_snap::save);
         SECBR("post-eng ");
-        if (ok) eng_stash(frame, g_trace_rb, eng_sect_start + 4, *(uint32_t*)eng_sect_start);
+        if (ok && selftest_on()) eng_stash(frame, g_trace_rb, eng_sect_start + 4, *(uint32_t*)eng_sect_start);
         ps_ir  += timed(&input_rec_save);
         SECBR("post-irec");
         ps_ih  += timed(&input_hist::save);
@@ -3937,8 +3938,7 @@ bool init(uint8_t local_player_idx)
     config.input_size = sizeof(uint16_t);
     // The GekkoNet save blob is just the SaveHeader now — snapshot_ring owns
     // the real state (dirty-page ring for the arenas, its own small-section
-    // ring). 1 MB is generous headroom for the header / the legacy bring-up
-    // path; it must match the cap passed to save_state_to_buf below.
+    // ring). It must match the cap passed to save_state_to_buf below.
     config.state_size = gekko_state_size();
     config.max_spectators = 0;
     config.input_prediction_window = PREDICTION_WINDOW;
@@ -4090,7 +4090,10 @@ bool init(uint8_t local_player_idx)
     // cpp_arena (the audio thread is kept out of the snapshot).
     cpp_arena::set_sim_thread(GetCurrentThreadId());
     engine_snap::rng_reset_cache();   // re-resolve cached RNG/sTask restore addrs for the new match
+    snapshot_ring::set_want_raw_checksum(getenv("SQUIROLL_DIAG") != nullptr);
     snapshot_ring::arm();
+    // Without snapshots a rollback cannot restore anything: end the match.
+    if (g_arena_rollback && !snapshot_ring::armed()) return false;
     apply_test_round_frames();
 
     log_printf("gekko_bridge: session up. local=%u\n", local_player_idx);
@@ -4159,6 +4162,7 @@ bool init_solo() {
     // Re-take the write-watch baseline for THIS round: the transition ran on the
     // vanilla loop (arena still capturing), so arm() re-mirrors the now-consistent
     // state as the round's rollback baseline.
+    snapshot_ring::set_want_raw_checksum(true);
     snapshot_ring::arm();
 
     // The battle is already created — vs.Initialize ran under the
@@ -4710,7 +4714,9 @@ void pre_arm_poll() {
     }
     if (!g_watch_for_fight || g_session) return;
     int st = 0;
-    if (read_battle_state(&st) && st == 8 /* Round_Fight */) {
+    if (!read_battle_state(&st)) return;
+    if (g_watch_dual && g_arena_rollback && (st == 2 || st == 4)) snapshot_ring::intro_sync();
+    if (st == 8 /* Round_Fight */) {
         g_watch_for_fight = false;
         if (g_watch_dual) {
             log_printf("[gekko_bridge] Round_Fight reached -> arming dual session\n");
@@ -4896,7 +4902,28 @@ int turbo_ticks() {
 
 // ------------------------------------------------------------------- tick --
 
-bool tick() {
+static FrameWork g_frame_work = {};
+FrameWork take_frame_work() { FrameWork w = g_frame_work; g_frame_work = {}; return w; }
+
+bool catch_up_due(uint32_t tick_us) {
+    static uint32_t since = 0;
+    ++since;
+    if (g_solo || !g_session || !g_session_started || g_draining) return false;
+    // Not around a round or match end, where both peers count frames to a barrier.
+    if (g_matchend_latch >= 0 || g_roundend_latch >= 0 || g_lockstep_req || g_in_lockstep) return false;
+    // Never two heavy ticks in one displayed frame.
+    if (g_frame_work.loads || g_frame_work.advances != 1 || tick_us > 6000) return false;
+    if (since < 4) return false;                        // 25% faster at most
+    GekkoNetworkStats ns = {};
+    gekko_network_stats(g_session, (uint8_t)(1 - g_local_idx), &ns);
+    // Level peers: the newest remote input is at most our frame plus the input
+    // delay, which is the same on both sides. Network delay only lowers it.
+    if (ns.remote_last_input_frame - g_trace_frame - g_local_delay < 2) return false;
+    since = 0;
+    return true;
+}
+
+bool tick(bool extra) {
     if (!g_active) return false;
 
     // DIAGNOSTIC: confirm the Squirrel VM heap is living in the arena.
@@ -4913,7 +4940,7 @@ bool tick() {
                        cpp_arena::used() / 1024,
                        (uint32_t)(cpp_arena::live_bytes() / 1024),
                        cpp_arena::capacity() / (1024 * 1024));
-            if ((arena_log % 1800) == 1) cpp_arena::churn_report(24);   // who churns the arena
+            if ((arena_log % 1800) == 1 && selftest_on()) cpp_arena::churn_report(24);   // who churns the arena
         }
         // DIAGNOSTIC: is the remote peer's traffic actually arriving?
         // kb_received ~0 on a peer => its socket gets no packets from the
@@ -5124,7 +5151,7 @@ bool tick() {
                                    e->data.desynced.frame,
                                    e->data.desynced.local_checksum,
                                    e->data.desynced.remote_checksum);
-                        bp_stash_dump((uint32_t)e->data.desynced.frame);
+                        if (selftest_on()) bp_stash_dump((uint32_t)e->data.desynced.frame);
                         log_state_fingerprint(g_trace_frame, g_trace_rb, "desync-abort");
                         battle_pools::log_fingerprint("desync-abort");
                         log_flush();
@@ -5334,6 +5361,8 @@ bool tick() {
                 );
                 LARGE_INTEGER _ts1; QueryPerformanceCounter(&_ts1);
                 g_perf_save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
+                g_frame_work.save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
+                ++g_frame_work.saves;
                 ++g_perf_nsave;
                 *e->data.save.state_len = n;
                 *e->data.save.checksum = cs;
@@ -5468,6 +5497,8 @@ bool tick() {
                                         e->data.load.state_len);
                     LARGE_INTEGER _tl1; QueryPerformanceCounter(&_tl1);
                     g_perf_load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
+                    g_frame_work.load += (uint64_t)(_tl1.QuadPart - _tl0.QuadPart);
+                    ++g_frame_work.loads;
                     ++g_perf_nload;
                 }
                 break;
@@ -5522,6 +5553,8 @@ bool tick() {
                 // must target that draw iteration (and gate the GPU off).
                 LARGE_INTEGER _ta1; QueryPerformanceCounter(&_ta1);
                 g_perf_adv += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
+                g_frame_work.advance += (uint64_t)(_ta1.QuadPart - _ta0.QuadPart);
+                ++g_frame_work.advances;
                 if (++g_perf_nadv >= 240) {
                     LARGE_INTEGER _fr; QueryPerformanceFrequency(&_fr);
                     uint64_t hz = (uint64_t)_fr.QuadPart;
@@ -5584,7 +5617,17 @@ bool tick() {
     // re-runs up to runahead times per frame during rollback). Keeping
     // it once-per-real-frame here keeps audio/RPC alive without
     // polluting the deterministic battle sim.
-    update_related(*INPUT_UPDATE_LIST_PTR);
+    if (!extra) update_related(*INPUT_UPDATE_LIST_PTR);
+
+    // A frame shown twice because the other player's inputs had not arrived.
+    if (g_session_started && !g_solo) {
+        static uint32_t stalled = 0;
+        if (!advanced) ++stalled;
+        else if (stalled) {
+            log_printf("[stall] f=%d waited %u frames for the other player\n", g_trace_frame, stalled);
+            stalled = 0;
+        }
+    }
 
     // Round-end check: once the fight is over (battle.state has left 8),
     // tear the session down so the non-interactive demo/transition runs

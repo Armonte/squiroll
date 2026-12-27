@@ -49,6 +49,8 @@ bool diag_on();
 // a raw hash is pointer-contaminated between processes. Tell capture() when the
 // result is actually wanted so it can skip the work entirely.
 void set_want_raw_checksum(bool on);
+// Builds the next session's baseline a little per intro frame, so arm() is short.
+void intro_sync();
 
 uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint32_t nocsum_tail = 0);
 

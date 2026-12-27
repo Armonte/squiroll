@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
@@ -413,40 +414,146 @@ static void hist_dump() {
     g_hist_frames = 0;
 }
 
-// A later match (or round) starts its frame count over on arenas that moved on
-// without captures. Every buffer from the first arm is kept; only what they hold
-// is replaced: no slot holds a frame, the mirror equals the live arenas, and the
-// write watch starts clean. Without this a rollback in the second match reversed
-// it onto pages of the first.
-static void rebase() {
-    LARGE_INTEGER fr, t0, t1; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&t0);
+// ---------------------------------------------------------------------------
+// The baseline: when a session arms, the mirror must equal the live arenas and
+// the write watch must be clean. Copying all 224 MB in the arming frame froze
+// the picture for 30-140 ms at every fight start, so the copy is spread over
+// the intro. The watch is cleared BEFORE a page is copied, so a page written
+// afterwards, by any thread, is flagged and copied again by catch_up().
+// Every page is still copied once per match.
+enum BaselineStage { BASE_NONE, BASE_COPYING, BASE_CURRENT };
+static BaselineStage g_base_stage = BASE_NONE;
+static int      g_base_arena = 0;
+static uint32_t g_base_page  = 0;
+
+// All ring memory is allocated together: a failure frees what it took, so a
+// later attempt starts from nothing.
+static void*    g_allocs[640];
+static uint32_t g_nallocs  = 0;
+static bool     g_prepared = false;
+static void* ring_alloc(size_t bytes) {
+    if (g_nallocs >= sizeof(g_allocs) / sizeof(g_allocs[0])) return nullptr;
+    void* p = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (p) g_allocs[g_nallocs++] = p;
+    return p;
+}
+
+static bool prepare_buffers();
+static bool prepare() {
+    if (g_prepared) return true;
+    if (prepare_buffers()) return g_prepared = true;
+    while (g_nallocs) VirtualFree(g_allocs[--g_nallocs], 0, MEM_RELEASE);
+    for (Arena& A : g_ar) A = Arena{};
+    for (Slot& S : g_ring) S = Slot{};
+    g_pool_base = nullptr; g_pool_free = nullptr; g_pgbuf = nullptr;
+    g_pool_pages = g_pool_nfree = 0;
+    return false;
+}
+
+static void baseline_begin() {
     for (Slot& S : g_ring) {
         S.frame = -1;
         S.sblob_len = 0;
         for (int a = 0; a < NARENA; ++a) S.dn[a] = 0;
     }
+    g_cur = -1;
     for (uint32_t i = 0; i < g_pool_pages; ++i) g_pool_free[i] = g_pool_pages - 1 - i;
     g_pool_nfree = g_pool_pages;
-    for (int a = 0; a < NARENA; ++a) {
-        Arena& A = g_ar[a];
+    for (Arena& A : g_ar) {
         if (!A.size) continue;
         // Cannot run dry: the pool holds every arena page plus the ring's share.
         for (uint32_t pg = 0; pg < A.npages; ++pg) A.mirror_pg[pg] = pool_take();
         ResetWriteWatch(A.base, A.size);
-        for (uint32_t pg = 0; pg < A.npages; ++pg) {
-            memcpy(pool_page(A.mirror_pg[pg]), A.base + (size_t)pg * PAGE, PAGE);
-            if (g_want_raw_cs) A.phash[pg] = hash_page(A.base + (size_t)pg * PAGE);
-        }
     }
-    g_cur = -1;
-    QueryPerformanceCounter(&t1);
-    log_printf("[snapshot_ring] new baseline for this match (%u ms)\n",
-               (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000 / fr.QuadPart));
+    g_base_arena = 0;
+    g_base_page  = 0;
+    g_base_stage = BASE_COPYING;
 }
 
-void arm() {
-    if (g_armed) { rebase(); return; }
+static void baseline_copy(uint32_t max_pages) {
+    while (g_base_arena < NARENA && max_pages) {
+        Arena& A = g_ar[g_base_arena];
+        if (g_base_page >= A.npages) { ++g_base_arena; g_base_page = 0; continue; }
+        memcpy(pool_page(A.mirror_pg[g_base_page]), A.base + (size_t)g_base_page * PAGE, PAGE);
+        ++g_base_page;
+        --max_pages;
+    }
+    if (g_base_arena == NARENA) g_base_stage = BASE_CURRENT;
+}
 
+// Copies up to max_pages of the pages written since the last pass; the rest stay
+// flagged. Returns how many it copied. The first pass over memory nothing has
+// used yet is long: reading such a page for the first time flags it as written.
+static uint32_t baseline_catch_up(uint32_t max_pages) {
+    uint32_t copied = 0;
+    for (Arena& A : g_ar) {
+        if (!A.size) continue;
+        if (copied >= max_pages) break;
+        ULONG_PTR cnt = (std::min)(A.npages, max_pages - copied);
+        ULONG gran = 0;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, A.base, A.size, g_pgbuf, &cnt, &gran) != 0) {
+            log_printf("[snapshot_ring] !! baseline: GetWriteWatch failed, copying the whole arena\n");
+            ResetWriteWatch(A.base, A.size);
+            for (uint32_t pg = 0; pg < A.npages; ++pg)
+                memcpy(pool_page(A.mirror_pg[pg]), A.base + (size_t)pg * PAGE, PAGE);
+            copied += A.npages;
+            continue;
+        }
+        for (ULONG_PTR i = 0; i < cnt; ++i) {
+            const uint32_t pg = (uint32_t)((uint8_t*)g_pgbuf[i] - A.base) / PAGE;
+            memcpy(pool_page(A.mirror_pg[pg]), A.base + (size_t)pg * PAGE, PAGE);
+        }
+        copied += (uint32_t)cnt;
+    }
+    return copied;
+}
+
+// SQUIROLL_BASECHK=1: every page equals its mirror, or has been written since.
+static void baseline_check() {
+    uint32_t bad = 0, rewritten = 0;
+    for (int a = 0; a < NARENA; ++a) {
+        Arena& A = g_ar[a];
+        for (uint32_t pg = 0; pg < A.npages; ++pg) {
+            uint8_t* live = A.base + (size_t)pg * PAGE;
+            if (!memcmp(pool_page(A.mirror_pg[pg]), live, PAGE)) continue;
+            void* hit[1]; ULONG_PTR n = 1; ULONG gran = 0;
+            if (GetWriteWatch(0, live, PAGE, hit, &n, &gran) == 0 && n == 1) { ++rewritten; continue; }
+            if (++bad <= 8) log_printf("[basechk] !! arena %d page %u differs from its mirror\n", a, pg);
+        }
+    }
+    log_printf("[basechk] %s: %u wrong pages, %u rewritten since\n", bad ? "!! FAIL" : "ok", bad, rewritten);
+}
+
+// One step per intro frame. Sim thread only, and only while no session and no
+// drain is alive: it takes the ring's pages back.
+void intro_sync() {
+    static constexpr uint32_t PAGES_PER_FRAME = 1024;   // 56 frames for 224 MB; the intro has ~270
+    static bool failed = false;
+    if (failed) return;
+    if (!prepare()) { failed = true; return; }          // arm() reports it and ends the match
+    if (g_base_stage == BASE_NONE) { baseline_begin(); return; }
+    if (g_base_stage == BASE_COPYING) { baseline_copy(PAGES_PER_FRAME); return; }
+
+    // First match: touch what the first battle frames will use, so they take no
+    // page faults. Only free pool pages and empty save buffers are written.
+    static uint32_t touch_pool = 0, touch_slot = 0;
+    static constexpr uint32_t SBLOB_TOUCH = 1280u * 1024;
+    if (touch_pool < g_pool_nfree) {
+        for (uint32_t n = 0; n < PAGES_PER_FRAME && touch_pool < g_pool_nfree; ++n, ++touch_pool)
+            *(volatile uint8_t*)pool_page(g_pool_free[touch_pool]) = 0;
+        return;
+    }
+    if (touch_slot < (uint32_t)RING) {
+        for (uint32_t o = 0; o < SBLOB_TOUCH; o += PAGE) *(volatile uint8_t*)(g_ring[touch_slot].sblob + o) = 0;
+        ++touch_slot;
+        return;
+    }
+    static uint32_t tick = 0;
+    static bool behind = false;
+    if (behind || (++tick & 7) == 0) behind = baseline_catch_up(PAGES_PER_FRAME) >= PAGES_PER_FRAME;
+}
+
+static bool prepare_buffers() {
     // tf4 arenas 3/4 are optional — registered only if tf4_arena intercepted
     // both pools (early enough, not disabled). Otherwise size 0 -> every loop
     // skips them gracefully and rollback runs on the three core arenas as before.
@@ -491,14 +598,12 @@ void arm() {
         for (int a = 0; a < NARENA; ++a) total_pages += src[a].size / PAGE;
         static constexpr uint32_t POOL_SPARE_PER_SLOT = 1536;
         g_pool_pages = total_pages + RING * POOL_SPARE_PER_SLOT;
-        g_pool_base = (uint8_t*)VirtualAlloc(nullptr, (size_t)g_pool_pages * PAGE,
-                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        g_pool_free = (uint32_t*)VirtualAlloc(nullptr, g_pool_pages * 4,
-                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        g_pool_base = (uint8_t*)ring_alloc((size_t)g_pool_pages * PAGE);
+        g_pool_free = (uint32_t*)ring_alloc(g_pool_pages * 4);
         if (!g_pool_base || !g_pool_free) {
             log_printf("[snapshot_ring] !! arm: mirror pool alloc failed (%u MB)\n",
                        (uint32_t)(((size_t)g_pool_pages * PAGE) >> 20));
-            return;
+            return false;
         }
         for (uint32_t i = 0; i < g_pool_pages; ++i) g_pool_free[i] = g_pool_pages - 1 - i;
         g_pool_nfree = g_pool_pages;
@@ -527,74 +632,45 @@ void arm() {
             log_printf("[snapshot_ring] !! arm: arena %d too large (%u MB) — "
                        "raise MAX_ARENA_BYTES / `seen` bitmap size\n",
                        a, src[a].size / (1024*1024));
-            return;
+            return false;
         }
         if (!A.base) {
             log_printf("[snapshot_ring] !! arm: arena %d not installed\n", a);
-            return;
+            return false;
         }
-        A.mirror_pg = (uint32_t*)VirtualAlloc(nullptr, A.npages * 4,
-                          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        A.phash  = (uint32_t*)VirtualAlloc(nullptr, A.npages * 4,
-                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        A.mirror_pg = (uint32_t*)ring_alloc(A.npages * 4);
+        A.phash  = (uint32_t*)ring_alloc(A.npages * 4);
         if (!A.mirror_pg || !A.phash) {
             log_printf("[snapshot_ring] !! arm: alloc failed (arena %d)\n", a);
-            return;
+            return false;
         }
-        // Baseline: mirror = current arena; per-page hashes; clear the watch.
-        // Baseline: one pool page per arena page, holding the arena's bytes.
-        for (uint32_t pg = 0; pg < A.npages; ++pg) {
-            const uint32_t idx = pool_take();
-            if (idx == NOPAGE) {
-                log_printf("[snapshot_ring] !! arm: mirror pool exhausted at arena "
-                           "%d page %u — raise POOL_SPARE\n", a, pg);
-                return;
-            }
-            A.mirror_pg[pg] = idx;
-            memcpy(pool_page(idx), A.base + (size_t)pg * PAGE, PAGE);
-        }
-        for (uint32_t pg = 0; pg < A.npages; ++pg)
-            A.phash[pg] = hash_page(A.base + pg * PAGE);
-        ResetWriteWatch(A.base, A.size);
         // T0b: one counter per page, only when asked for.
         if (pagehist_every()) {
-            g_hist[a] = (uint32_t*)VirtualAlloc(nullptr, A.npages * 4,
-                            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            g_hist[a] = (uint32_t*)ring_alloc(A.npages * 4);
             if (!g_hist[a])
                 log_printf("[pagehist] !! histogram alloc failed (arena %d)\n", a);
         }
-        // T0a: time the syscall here, with the dirty set freshly cleared.
-        if (getenv("SQUIROLL_WWBENCH")) {
-            log_printf("[wwbench] arena %d:\n", a);
-            ww_bench(A.base, A.size);
-            ResetWriteWatch(A.base, A.size);
-        }
     }
 
-    g_pgbuf = (void**)VirtualAlloc(nullptr, (maxpages + 16) * sizeof(void*),
-                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_pgbuf = (void**)ring_alloc((maxpages + 16) * sizeof(void*));
     if (!g_pgbuf) {
         log_printf("[snapshot_ring] !! arm: pgbuf alloc failed\n");
-        return;
+        return false;
     }
 
     for (int s = 0; s < RING; ++s) {
         Slot& S = g_ring[s];
         S.frame = -1;
-        S.sblob = (uint8_t*)VirtualAlloc(nullptr, SMALL_CAP,
-                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        S.sblob = (uint8_t*)ring_alloc(SMALL_CAP);
         bool delta_ok = true;
         for (int a = 0; a < NARENA; ++a) {
-            S.delta[a] = (uint8_t*)VirtualAlloc(nullptr, DELTA_MAXREC[a] * REC,
-                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            S.delta[a] = (uint8_t*)ring_alloc(DELTA_MAXREC[a] * REC);
             if (!S.delta[a]) delta_ok = false;
             // DIAGNOSTIC: phash snapshot, npages * 4. Cheap. Skip zero-size
             // arenas (VirtualAlloc(0) fails) — their phash_snap is never read
             // (divf/diagnostics run only for arenas [0, NDIAG)).
             if (g_ar[a].npages) {
-                S.phash_snap[a] = (uint32_t*)VirtualAlloc(nullptr,
-                                      g_ar[a].npages * 4u,
-                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                S.phash_snap[a] = (uint32_t*)ring_alloc(g_ar[a].npages * 4u);
                 if (!S.phash_snap[a]) delta_ok = false;
             } else {
                 S.phash_snap[a] = nullptr;
@@ -602,26 +678,50 @@ void arm() {
         }
         // DIAGNOSTIC: per-target-page byte shadows (4 KB each).
         for (int i = 0; i < N_TARGETS; ++i) {
-            S.page_snap[i] = (uint8_t*)VirtualAlloc(nullptr, PAGE,
-                                  MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            S.page_snap[i] = (uint8_t*)ring_alloc(PAGE);
             if (!S.page_snap[i]) delta_ok = false;
         }
         if (!S.sblob || !delta_ok) {
             log_printf("[snapshot_ring] !! arm: ring slot %d alloc failed\n", s);
-            return;
+            return false;
         }
     }
 
-    g_cur   = -1;
-    g_armed = true;
-    g_diag  = (getenv("SQUIROLL_DIAG") != nullptr);
-    log_printf("[snapshot_ring] armed (diag=%d): sq=%uMB bullet=%uMB cpp=%uMB "
+    log_printf("[snapshot_ring] ready: sq=%uMB bullet=%uMB cpp=%uMB "
                "tf4A=%uMB tf4B=%uMB ring=%d (tf4 %s)\n",
-               (int)g_diag,
                g_ar[0].size / (1024 * 1024), g_ar[1].size / (1024 * 1024),
                g_ar[2].size / (1024 * 1024), g_ar[3].size / (1024 * 1024),
                g_ar[4].size / (1024 * 1024), RING,
                tf4_on ? "ON" : "OFF");
+    return true;
+}
+
+void arm() {
+    LARGE_INTEGER fr, t0, t1; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&t0);
+    g_armed = false;
+    g_diag  = (getenv("SQUIROLL_DIAG") != nullptr);
+    if (!prepare()) {
+        log_printf("[snapshot_ring] !! arm: no memory for the snapshot ring\n");
+        return;
+    }
+    if (getenv("SQUIROLL_WWBENCH")) {
+        for (Arena& A : g_ar) if (A.size) ww_bench(A.base, A.size);
+        g_base_stage = BASE_NONE;                       // it cleared the watch
+    }
+    if (g_base_stage == BASE_NONE) baseline_begin();
+    const uint32_t left = g_base_stage == BASE_COPYING;
+    if (left) baseline_copy(UINT32_MAX);
+    const uint32_t copied = baseline_catch_up(UINT32_MAX);
+    if (g_want_raw_cs || g_diag)
+        for (Arena& A : g_ar)
+            for (uint32_t pg = 0; pg < A.npages; ++pg) A.phash[pg] = hash_page(A.base + (size_t)pg * PAGE);
+    g_base_stage = BASE_NONE;
+    g_armed = true;
+    QueryPerformanceCounter(&t1);
+    log_printf("[snapshot_ring] armed in %u us (diag=%d, %u pages caught up%s)\n",
+               (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000000 / fr.QuadPart), (int)g_diag, copied,
+               left ? ", copy was not finished in the intro" : "");
+    if (getenv("SQUIROLL_BASECHK")) baseline_check();
 }
 
 bool armed() { return g_armed; }
@@ -1222,7 +1322,7 @@ uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint3
     // sq(0)/bt(1) arena page. On the forward save snapshot the sq/bt phash into
     // the slot; on a resim re-capture of the same frame compare and report the
     // FIRST diverging page -> arena base+offset, once, so it can be Dr0'd / IDA'd.
-    if (!g_diag) {   // in diag mode the [divf] block below already does this
+    if (!g_diag && g_want_raw_cs) {   // netplay keeps no page hashes; in diag mode the [divf] block below already does this
         Slot& St = g_ring[frame % RING];
         // Optional byte shadow of one sq/bt page (SQUIROLL_SHADOW_PG=N, arena
         // SQUIROLL_SHADOW_ARENA=0|1) so the tripwire can byte-diff it and print
@@ -1732,12 +1832,15 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
     //   =2 skip revert for ALL arenas
     static const int no_step0 = []{
         const char* e = getenv("SQUIROLL_NO_STEP0"); return e ? atoi(e) : 0; }();
+    static UsedRange before[NARENA][4];
+    static int       nbefore[NARENA];
     for (int a = 0; a < NARENA; ++a) {
         Arena& A = g_ar[a];
+        nbefore[a] = 0;
         if (!A.size) continue;
         // Used extents only — same reason as in capture().
-        UsedRange ur[4];
-        int nur = arena_used_ranges(a, ur, 4);
+        UsedRange* ur = before[a];
+        int nur = nbefore[a] = arena_used_ranges(a, ur, 4);
         ULONG_PTR count = 0;
         ULONG     gran  = 0;
         LARGE_INTEGER w0; QueryPerformanceCounter(&w0);
@@ -1829,8 +1932,9 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
                 uint32_t off = addr - lo;
                 memcpy(A.base   + off, s_spbuf + pos, len);
                 mirror_write(A, off, s_spbuf + pos, len);
-                for (uint32_t o = off & ~(PAGE - 1); o < off + len; o += PAGE)
-                    A.phash[o / PAGE] = hash_page(A.base + o);
+                if (g_want_raw_cs)
+                    for (uint32_t o = off & ~(PAGE - 1); o < off + len; o += PAGE)
+                        A.phash[o / PAGE] = hash_page(A.base + o);
                 ++applied;
                 break;
             }
@@ -1871,8 +1975,21 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
 
     // Discard the write-watch entries our own restore writes just produced,
     // so the next capture sees only the re-sim advance's dirty pages.
-    for (int a = 0; a < NARENA; ++a)
-        if (g_ar[a].size) ResetWriteWatch(g_ar[a].base, g_ar[a].size);
+    // The arena headers were just rolled back, so the used ranges may have
+    // shrunk: clear the ranges from before the restore too.
+    for (int a = 0; a < NARENA; ++a) {
+        if (!g_ar[a].size) continue;
+        UsedRange now[4];
+        const int n = arena_used_ranges(a, now, 4);
+        for (int u = 0; u < n || u < nbefore[a]; ++u) {
+            UsedRange r = u < n ? now[u] : before[a][u];
+            if (u < n && u < nbefore[a]) {
+                if (now[u].base == before[a][u].base) r.size = (std::max)(now[u].size, before[a][u].size);
+                else ResetWriteWatch(before[a][u].base, before[a][u].size);
+            }
+            ResetWriteWatch(r.base, r.size);
+        }
+    }
     LARGE_INTEGER rp2; QueryPerformanceCounter(&rp2); r_rww += rp2.QuadPart - rp1.QuadPart;
     if (++r_n >= 120) {
         LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); uint64_t hz = fr.QuadPart;

@@ -93,6 +93,9 @@ void open_log_file(const char* path);
 // transitions, warnings, desyncs, crashes) stays unconditional — that is the log
 // you always want and it costs nothing.
 bool log_trace_on();
+// SQUIROLL_SELFTEST=1 (or SQUIROLL_TRACE=1): run the checks that compare every
+// save and walk the arenas. Off for players and for speed measurements.
+bool selftest_on();
 
 void log_flush();
 // Synchronously flush the async log queue from the faulting thread —

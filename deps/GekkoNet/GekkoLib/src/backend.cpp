@@ -289,20 +289,21 @@ bool Gekko::MessageSystem::CheckStatusActors()
         }
         for (auto& player : *current) {
             if (player->GetStatus() == Initiating) {
+                if (player->sync_num >= NUM_TO_SYNC) {
+                    // Every reply is in. Waiting for the resend timer here
+                    // started this peer up to 200 ms after the other one.
+                    player->SetStatus(Connected);
+                    session_events.AddPlayerConnectedEvent(player->handle);
+                    continue;
+                }
                 if (player->stats.last_sent_sync_message + NetStats::SYNC_MSG_DELAY < now) {
                     if (player->sync_num == 0) {
                         SendSyncRequest(&player->address);
-                        player->stats.last_sent_sync_message = now;
-                    }
-                    else if (player->sync_num < NUM_TO_SYNC) {
-                        SendSyncResponse(&player->address, player->session_magic);
-                        player->stats.last_sent_sync_message = now;
                     }
                     else {
-                        player->SetStatus(Connected);
-                        session_events.AddPlayerConnectedEvent(player->handle);
-                        result++;
+                        SendSyncResponse(&player->address, player->session_magic);
                     }
+                    player->stats.last_sent_sync_message = now;
                 }
                 result--;
             }
@@ -598,7 +599,11 @@ void Gekko::MessageSystem::OnSyncRequest(NetAddress& addr, NetPacket& pkt)
         for (auto& player : *current) {
             if (player->address.Equals(addr)) {
                 player->session_magic = body->rng_data;
-                if (player->sync_num == 0) {
+                // A connected remote whose inputs have not arrived may still be
+                // waiting for its first reply.
+                const bool still_syncing = i == 0 && player->GetStatus() == Connected &&
+                    _net_player_queue[player->handle].last_added_input < 0;
+                if (player->sync_num == 0 || still_syncing) {
                     player->stats.last_sent_sync_message = now;
                     should_send++;
                 }
@@ -628,8 +633,16 @@ void Gekko::MessageSystem::OnSyncResponse(NetAddress& addr, NetPacket& pkt)
 
         for (auto& player : *current) {
             if (player->GetStatus() == Connected) {
-                // connected but the remote is still asking ? maybe high packet loss? send a response again
-                should_send++;
+                // Connected, but the remote may have lost our last reply: answer it
+                // until its first input arrives. Both peers can be connected here,
+                // so without that end and the delay they would answer each other
+                // for the whole session.
+                if (player->address.Equals(addr) &&
+                    (i == 1 || _net_player_queue[player->handle].last_added_input < 0) &&
+                    player->stats.last_sent_sync_message + NetStats::SYNC_MSG_DELAY < now) {
+                    player->stats.last_sent_sync_message = now;
+                    should_send++;
+                }
                 continue;
             }
 

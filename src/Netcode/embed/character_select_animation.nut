@@ -195,6 +195,8 @@ function Initialize()
 			v = {
 				icon = ::manbow.Sprite()
 				id = i
+				shown = ::network.icon[i]
+				texture = null
 			};
 			if (!::setting.network.hide_profile_pictures &&
 				::network.icon[i] != "" &&
@@ -212,9 +214,13 @@ function Initialize()
 			v.text.y = v.icon.y + 2;
 			v.text.ConnectRenderSlot(::graphics.slot.ui, 40000);
 			v.Update <- function () {
-				if (::network.icon[id] != "") {
-					local new_icon = ::manbow.Texture();
-					new_icon.CreateFromBase64(::network.icon[id], 32, 32);
+				// The picture arrives in parts: decode it when it changes, not every frame.
+				local data = ::network.icon[id];
+				if (data == "" || data == shown || ::setting.network.hide_profile_pictures) return;
+				shown = data;
+				local new_icon = ::manbow.Texture();
+				if (new_icon.CreateFromBase64(data, 32, 32)) {
+					texture = new_icon;
 					icon.Initialize(new_icon, 0, 0, 32, 32);
 				}
 			};

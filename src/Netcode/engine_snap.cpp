@@ -5,6 +5,9 @@
 #include "engine_snap.h"
 #include "patch_utils.h"   // _R address literal
 #include "log.h"
+#include "sq_arena.h"
+#include "bullet_arena.h"
+#include "cpp_arena.h"
 
 namespace engine_snap {
 namespace {
@@ -110,20 +113,55 @@ static constexpr int      MAX_REGIONS = 64;
 // .data capture split — and thus the blob structure and its checksum —
 // diverge even when the bytes matched (the residual `eng` desync). Reads and
 // writes are both fine on WRITECOPY pages (a write just COWs to a private RW).
+// VirtualQuery walks the pages of the region it reports, which takes long inside
+// a 64-128 MB arena, and one resolve asks about the same few regions dozens of
+// times. A pass remembers the ranges it has already accepted; nothing is kept
+// between passes.
+struct OkSpan { uintptr_t lo, hi; };
+static OkSpan   g_ok[128];
+static int      g_nok = 0;
+static bool     g_ok_pass = false;
+static uint32_t g_ok_queries = 0;
+
 static bool region_ok(const void* p, uint32_t len) {
     if (!p || len == 0) return false;
     uintptr_t a = (uintptr_t)p, e = a + len;
     while (a < e) {
+        uintptr_t known = 0;
+        for (int i = 0; g_ok_pass && i < g_nok; ++i)
+            if (a >= g_ok[i].lo && a < g_ok[i].hi) { known = g_ok[i].hi; break; }
+        if (known) { a = known; continue; }
+        ++g_ok_queries;
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((void*)a, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
         if (mbi.State != MEM_COMMIT) return false;
         if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
         uintptr_t rend = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
         if (rend <= a) return false;
+        if (g_ok_pass && g_nok < (int)(sizeof(g_ok) / sizeof(g_ok[0])))
+            g_ok[g_nok++] = { (uintptr_t)mbi.BaseAddress, rend };
         a = rend;
     }
     return true;
 }
+
+struct ResolvePass {
+    const char* what;
+    LARGE_INTEGER t0;
+    explicit ResolvePass(const char* w) : what(w) {
+        QueryPerformanceCounter(&t0);
+        g_nok = 0; g_ok_queries = 0; g_ok_pass = true;
+        // Asked from its base, one query covers a whole arena.
+        for (uint8_t* base : { sq_arena::base(), bullet_arena::base(), cpp_arena::base() })
+            if (base) region_ok(base, 1);
+    }
+    ~ResolvePass() {
+        g_ok_pass = false; g_nok = 0;
+        LARGE_INTEGER t1, fr; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fr);
+        log_printf("[engine_snap] resolved %s in %u us (%u queries)\n", what,
+                   (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000000 / fr.QuadPart), g_ok_queries);
+    }
+};
 
 struct Region { void* addr; uint32_t len; };
 
@@ -131,6 +169,7 @@ struct Region { void* addr; uint32_t len; };
 // fresh each call; every address is stable for the whole battle, so a
 // region recorded at save time is still valid at the matching load.
 static int collect(Region* r) {
+    ResolvePass pass("engine");
     int n = 0;
     auto add = [&](void* a, uint32_t l) {
         if (n < MAX_REGIONS && region_ok(a, l)) {
@@ -613,6 +652,7 @@ static int rng_collect(NcRegion* r, int maxn) {
         for (int i = 0; i < n; ++i) r[i] = g_nc_cache[i];
         return n;
     }
+    ResolvePass pass("rng");
     int n = 0, n_rng = 0;
     void* mgr = *(void**)(0x4DB0C4_R);
     if (mgr && region_ok(mgr, 12)) {
@@ -746,6 +786,7 @@ static bool g_skip_d3d_band = []{ const char* e = getenv("SQUIROLL_SKIP_D3D_BAND
 static bool restore_wp(const char* tag, uint32_t a, uint32_t l) {
     static int budget = 60;
     if (a < 0x01000000u || a >= 0x24000000u) return false;
+    if (!g_skip_d3d_band && !selftest_on()) return false;
     if (!in_d3d_band(a)) return false;       // only the D3D-band clobbers matter
     if (budget <= 0) return g_skip_d3d_band;
     --budget;

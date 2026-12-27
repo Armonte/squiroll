@@ -141,6 +141,9 @@ void stdcall better_game_loop() {
     uint32_t frames_this_sec = 0;
     int64_t leniency = get_timer_leniency() * 10000;
 
+    uint64_t lateness = 0;
+    const uint64_t max_recover = qpc_second_frequency / 250;
+
     while (expect(!exit_requested, true)) {
         ++g_real_frame;   // one per real displayed frame (all branches)
 
@@ -190,11 +193,20 @@ void stdcall better_game_loop() {
                 char b[8] = {0};
                 return GetEnvironmentVariableA("SQUIROLL_NO_TIMESYNC", b, sizeof b) == 0;
             }();
-            if (timesync && gekko_bridge::frames_ahead() > 0.5f)
-                frame_period += qpc_frame_frequency / 64;   // ~1.6%
+            static bool slowing = false;   // two thresholds, so it does not flicker
+            const float ahead = timesync ? gekko_bridge::frames_ahead() : 0.0f;
+            slowing = ahead > (slowing ? 0.25f : 0.75f);
+            if (slowing)
+                frame_period += (uint64_t)(qpc_frame_frequency * (ahead < 1.0f ? ahead : 1.0f) / 64);   // up to ~1.6%
         }
-        uint64_t qpc_target = current_qpc() + frame_period;
-        timer.set(166667 - leniency);
+        // Time lost by a slightly late frame is made up over the next ones, at
+        // most 4 ms each, so one late wake-up does not shift the match for good.
+        const uint64_t qpc_start = current_qpc();
+        const uint64_t recover = lateness < max_recover ? lateness : max_recover;
+        lateness -= recover;
+        const uint64_t qpc_target = qpc_start + frame_period - recover;
+        const int64_t time_left = (int64_t)((qpc_target - qpc_start) * 10000000 / qpc_second_frequency) - leniency;
+        if (time_left > 0) timer.set(time_left);
 
         // tick() pumps the UDP poll + session events whenever a session
         // exists. Pre-SessionStarted it does only that, so the vanilla
@@ -202,6 +214,7 @@ void stdcall better_game_loop() {
         // Post-SessionStarted, tick() owns the frame loop (calls
         // advance_one_frame from gekko Advance events) and we skip the
         // vanilla run_update_list to avoid double-stepping the engine.
+        uint64_t qpc_render = qpc_start;
         cpp_arena::run_posted_callbacks();
         if (gekko_bridge::is_session_started()) {
             // tick() IS the frame loop now — it steps the engine via
@@ -220,7 +233,10 @@ void stdcall better_game_loop() {
             for (int i = 0, n = gekko_bridge::turbo_ticks(); i < n; ++i) {
                 gekko_bridge::tick();
             }
+            if (gekko_bridge::catch_up_due((uint32_t)((current_qpc() - qpc_start) * 1000000 / qpc_second_frequency)))
+                gekko_bridge::tick(true);
             gekko_bridge::heap_scan_phase("pre-render");
+            qpc_render = current_qpc();
             frames_this_sec += window_render();
             gekko_bridge::heap_scan_phase("post-render");
         } else if (gekko_bridge::is_active()) {
@@ -236,6 +252,7 @@ void stdcall better_game_loop() {
             gekko_bridge::hold_vanilla_feed();   // keep feeding the peer's delay netcode
             gekko_bridge::tick();
             gekko_bridge::heap_scan_phase("pre-render");
+            qpc_render = current_qpc();
             frames_this_sec += window_render();
             gekko_bridge::heap_scan_phase("post-render");
         } else if (gekko_bridge::is_holding_transition()) {
@@ -245,6 +262,7 @@ void stdcall better_game_loop() {
             // rendering until the remote has reached the latch frame too.
             gekko_bridge::hold_poll();
             gekko_bridge::heap_scan_phase("pre-render");
+            qpc_render = current_qpc();
             frames_this_sec += window_render();
             gekko_bridge::heap_scan_phase("post-render");
         } else {
@@ -257,6 +275,7 @@ void stdcall better_game_loop() {
             gekko_bridge::pre_arm_poll();
             // NOTE: Not handling "SkipRender" because that doesn't seem to be used in AoCF
             gekko_bridge::heap_scan_phase("pre-render");
+            qpc_render = current_qpc();
             frames_this_sec += window_render();
             gekko_bridge::heap_scan_phase("post-render");
         }
@@ -269,11 +288,13 @@ void stdcall better_game_loop() {
         // are fully buffered (see open_log_file); flushing here keeps
         // them current without the per-line disk/console writes that
         // were stalling the frame.
+        const uint64_t qpc_log = current_qpc();
         log_flush();
 
         uint64_t now = current_qpc();
+        const uint64_t qpc_work_end = now;
         if (now < qpc_target) {
-            timer.wait();
+            if (time_left > 0) timer.wait();
             now = current_qpc();
             if (now > qpc_target) {
                 log_printf("Scheduler overshot frame deadline by %llu " SYNC_UNIT_STR "\n", qpc_to_sync_time(now - qpc_target));
@@ -284,6 +305,22 @@ void stdcall better_game_loop() {
                     now = current_qpc();
                 }
             }
+        }
+
+        // A load or a dragged window is not made up: that would be a fast-forward.
+        const uint64_t late = now > qpc_target ? now - qpc_target : 0;
+        lateness = late > qpc_frame_frequency ? 0 : lateness + late;
+        if (lateness > qpc_frame_frequency) lateness = qpc_frame_frequency;
+
+        // Where a late frame spent its time: everything before the draw, the
+        // draw (with present), the log and the wait for the next frame.
+        const gekko_bridge::FrameWork fw = gekko_bridge::take_frame_work();
+        if (now - qpc_start > frame_period + qpc_frame_frequency / 4) {
+            const auto us = [](uint64_t t) { return (unsigned)(t * 1000000 / qpc_second_frequency); };
+            log_printf("[slow] frame=%u late=%u us  update=%u (load %ux %u, save %ux %u, advance %ux %u) draw=%u log=%u wait=%u\n",
+                       (unsigned)g_real_frame, us(now - qpc_start - frame_period), us(qpc_render - qpc_start),
+                       fw.loads, us(fw.load), fw.saves, us(fw.save), fw.advances, us(fw.advance),
+                       us(qpc_log - qpc_render), us(qpc_work_end - qpc_log), us(now - qpc_work_end));
         }
 
         if (expect_chance(now >= qpc_next_fps_update, true, FRAC_SECONDS_PER_FRAME)) {
@@ -340,6 +377,13 @@ LRESULT stdcall WndProc_custom(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam
 }
 
 void init_better_game_loop() {
+    // After a Present that reports the window hidden, the game sleeps 16 ms on
+    // top of the loop's own wait, which slows the opponent too. Skip the sleep.
+    if (*(const uint8_t*)0xE529_R == 0x74 && *(const uint8_t*)0xE52A_R == 0x08)
+        mem_write(0xE529_R, PATCH_BYTES<0xEB>);
+    else
+        log_printf("!! present sleep patch: unexpected bytes at 0xE529\n");
+
     hotpatch_rel32(game_loop_call_addr, better_game_loop);
 
     mem_write(0xEA21_R, &current_fps);

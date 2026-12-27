@@ -1705,10 +1705,10 @@ void load(const uint8_t* blob, uint32_t len) {
     // mismatch means save/load is not a faithful round-trip. This is THE
     // oracle for any change to this file: it catches a wrong free set or a
     // wrong live set here, as a log line, instead of as a cross-peer desync or
-    // an `eip` inside the pool region minutes later. Capped at 24 loads by
-    // default (the blob is ~0.25 MB, so it is cheap but not free);
+    // an `eip` inside the pool region minutes later. SQUIROLL_SELFTEST=1 runs
+    // it for the first 24 loads (the blob is ~0.25 MB: cheap but not free);
     // SQUIROLL_BPVALIDATE=1 runs it for the whole session.
-    static int bp_selftest = 24;
+    static int bp_selftest = selftest_on() ? 24 : 0;
     if (bp_selftest > 0 || validate_on()) {
         if (bp_selftest > 0) --bp_selftest;
         static constexpr uint32_t RE_CAP = 24u * 1024 * 1024;
