@@ -111,8 +111,7 @@ class Server extends ::manbow.NetworkServer {
     function HandleRequest(id,request) {
         if (request.version != ::GetVersion())
             return {success = false, message = "version"};
-        if (::network.inst)
-            return {success = false, message = ""};
+        // Spectators join a running match, so they come before the busy check.
         if (request.is_watch) {
             if (id == 0)
                 return {success = false, message = ::config.network.allow_watch ? "ready" : "watch"};
@@ -120,7 +119,7 @@ class Server extends ::manbow.NetworkServer {
                 return {success = false, message = "watch"};
             return {success = true, message = ""};
         }
-        if (id > 0)
+        if (id > 0 || ::network.inst)
             return {success = false, message = "busy"};
         return {success = true, message = ""}; 
     }
