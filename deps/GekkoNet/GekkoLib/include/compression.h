@@ -42,7 +42,8 @@ namespace Gekko {
             u8 count = 0;
             u8 value = 0;
 
-            while (idx < length) {
+            // a trailing odd byte is not a full (count, value) pair
+            while (idx + 1 < length) {
                 count = data[idx];
                 value = data[idx + 1];
 

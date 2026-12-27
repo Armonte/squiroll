@@ -474,8 +474,36 @@ void Gekko::MessageSystem::SendDataTo(NetData* pkt, GekkoNetAdapter* host)
     }
 }
 
+// The header type and the body type are read from the wire separately, so a
+// malformed packet can claim one and carry the other (or carry no body at all).
+static bool BodyMatchesHeader(const Gekko::NetPacket& pkt)
+{
+    using namespace Gekko;
+    const MsgBody* body = pkt.body.get();
+    switch (pkt.header.type) {
+    case SyncRequest:
+    case SyncResponse:
+        return dynamic_cast<const SyncMsg*>(body) != nullptr;
+    case Inputs:
+    case SpectatorInputs:
+        return dynamic_cast<const InputMsg*>(body) != nullptr;
+    case InputAck:
+        return dynamic_cast<const InputAckMsg*>(body) != nullptr;
+    case SessionHealth:
+        return dynamic_cast<const SessionHealthMsg*>(body) != nullptr;
+    case NetworkHealth:
+        return dynamic_cast<const NetworkHealthMsg*>(body) != nullptr;
+    default:
+        return false;
+    }
+}
+
 void Gekko::MessageSystem::ParsePacket(NetAddress& addr, NetPacket& pkt, u32 packet_size)
 {
+    if (!BodyMatchesHeader(pkt)) {
+        return;
+    }
+
     u64 now = TimeSinceEpoch();
     // update receive timers.
     std::vector<std::unique_ptr<Player>>* current = &remotes;
@@ -648,6 +676,14 @@ void Gekko::MessageSystem::OnInputs(NetAddress& addr, NetPacket& pkt)
     const u32 input_count = body->input_count;
 
     const bool is_spectator = (pkt.header.type == SpectatorInputs);
+
+    // input_count comes from the sender: never read past what it actually sent.
+    const size_t inputs_per_frame = is_spectator
+        ? (size_t)_num_players
+        : GetRemoteHandlesForAddress(&addr).size();
+    if ((size_t)input_count * inputs_per_frame * _input_size > body->inputs.size()) {
+        return;
+    }
 
     if (is_spectator) {
         for (u32 frame_idx = 0; frame_idx < input_count; frame_idx++) {
