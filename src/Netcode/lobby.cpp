@@ -310,6 +310,14 @@ inline void enable_addr_reuse(SOCKET sock) {
     ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&enable, sizeof(BOOL));
 }
 
+// Tests between two PCs without the lobby: the joiner uses a fixed port
+// (SQUIROLL_TEST_BIND) so the host can open the way for it (SQUIROLL_TEST_PUNCH),
+// as the lobby does for its games.
+static uint16_t test_bind_port() {
+    static const int port = []{ char b[8]; return GetEnvironmentVariableA("SQUIROLL_TEST_BIND", b, sizeof(b)) ? atoi(b) : 0; }();
+    return (uint16_t)port;
+}
+
 inline SOCKET create_punch_socket_no_lock(uint16_t port) {
     SocketUDP sock = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, NULL, 0, WSA_FLAG_OVERLAPPED);
     if (sock) {
@@ -397,6 +405,8 @@ SOCKET WSAAPI inherit_punch_socket(int af, int type, int protocol, LPWSAPROTOCOL
                 //enable_addr_reuse(sock_ret);
                 punch_socket_is_loaned = true;
                 punch_socket = sock_ret;
+                // A client leaves its port to Windows and never binds.
+                if (const uint16_t port = test_bind_port()) sock_ret.bind(port);
             }
         }
         punch_socket_is_inherited = (bool)sock_ret;
@@ -467,17 +477,6 @@ int WSAAPI bind_inherited_socket(SOCKET s, const sockaddr* name, int namelen) {
     }
     port = ntoh(port);
     lobby_debug_printf("BNDB:%u (PUNCH: %s)\n", port, bool_str(s == punch_socket));
-
-    // Tests between two PCs without the lobby: join from a fixed port, and open
-    // the way for the other side from here, as the lobby does for its games.
-    static const int test_bind = []{ char b[8]; return GetEnvironmentVariableA("SQUIROLL_TEST_BIND", b, sizeof(b)) ? atoi(b) : 0; }();
-    sockaddr_storage test_name;
-    if (test_bind && !port && (size_t)namelen <= sizeof(test_name)) {
-        memcpy(&test_name, name, namelen);
-        if (test_name.ss_family == AF_INET) ((sockaddr_in*)&test_name)->sin_port = hton((uint16_t)test_bind);
-        else                                ((sockaddr_in6*)&test_name)->sin6_port = hton((uint16_t)test_bind);
-        name = (const sockaddr*)&test_name;
-    }
 
     int ret = bind(s, name, namelen);
     test_punch(s, name);

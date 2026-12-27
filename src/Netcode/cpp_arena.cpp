@@ -1085,7 +1085,14 @@ static void run_posted() {
     if (!InterlockedExchange(&g_posted_pending, 0)) return;
     NetScope scope;
     typedef void thiscall run_one_frame_t(void*);
+    // The simulation's own slot list must stay in the arena; on the real heap a
+    // rollback restores a pointer to a block that was freed.
+    void** sim = *(void***)(0x49B01C_R);
+    const bool was_inside = sim && in_arena(sim[1]);
     ((run_one_frame_t*)(0x2FAD0_R))(g_posted.api);
+    if (was_inside && !in_arena(sim[1]))
+        log_printf("[cpp_arena] !! a posted callback moved the simulation's slot list to the real heap (%p) f=%d\n",
+                   sim[1], gekko_bridge::g_trace_frame);
 }
 
 static bool caller_excluded(uint32_t abs_caller) {
