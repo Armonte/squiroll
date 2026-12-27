@@ -71,6 +71,11 @@ static void set_fullscreen(BOOL fullscreen) {
 }
 
 static void cdecl set_window_mode_custom(int, int, bool fullscreen, bool vsync) {
+    if (hidden_run::enabled()) {   // test runs can pick it: SQUIROLL_VSYNC=0/1
+        char b[4] = {};
+        if (GetEnvironmentVariableA("SQUIROLL_VSYNC", b, sizeof b) > 0) vsync = b[0] == '1';
+        log_printf("[hidden] vsync %s\n", vsync ? "on" : "off");
+    }
     set_fullscreen(fullscreen);
     *window_vsync = vsync;
     *window_present_interval = vsync;
