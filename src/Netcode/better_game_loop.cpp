@@ -16,6 +16,7 @@
 #include "render_arena.h"
 #include "hidden_run.h"
 #include "fast_inflate.h"
+#include "load_profile.h"
 
 // Superluminal markers for debugging frametime spikes
 #define PROFILING 0
@@ -148,10 +149,12 @@ void stdcall better_game_loop() {
     int64_t leniency = get_timer_leniency() * 10000;
 
     uint64_t lateness = 0;
+    load_profile::start();
     const uint64_t max_recover = qpc_second_frequency / 250;
 
     while (expect(!exit_requested, true)) {
-        ++g_real_frame;   // one per real displayed frame (all branches)
+        ++g_real_frame;
+        load_profile::frame(g_real_frame);   // one per real displayed frame (all branches)
 
         // Tick the cpp_arena quarantine clock outside a session too.
         //
@@ -352,6 +355,7 @@ void stdcall better_game_loop() {
     }
     // [r2diag] a silent process exit (no crash, no watchdog) = the frame loop
     // returned; name why so a window close / quit message is distinguishable.
+    load_profile::finish();
     log_printf("[loop] frame loop exited: exit_requested=%d real_frame=%u\n", (int)exit_requested, (unsigned)g_real_frame);
     // Tear the rollback stack down BEFORE handing control to th155's own
     // shutdown below. WM_DESTROY runs the engine's destructors, and until this
