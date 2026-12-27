@@ -54,6 +54,7 @@ embed/loop.nut=data/script/loop.nut
 
 # === NEW FILES ===
 embed/credits.nut=squiroll/credits.nut
+embed/test_driver.nut=squiroll/test_driver.nut
 
 # Plugin
 embed/plugin/core/input.nut=squiroll/plugin/core/input.nut

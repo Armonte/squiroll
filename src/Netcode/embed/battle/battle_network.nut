@@ -3,6 +3,7 @@ local network_task = {};
 network_task.Update <- function (){
 	if (this.team[0].input.b10 == 120 || this.team[1].input.b10 == 120)
 	{
+		this.ending = 1;
 		::sound.StopBGM(500);
 		::loop.EndWithFade();
 	}

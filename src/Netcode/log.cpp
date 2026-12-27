@@ -41,7 +41,16 @@ mbox_t* log_mbox = &normal_mbox;
 // fully control — doing nothing but fwrite — has no such problem.
 // ---------------------------------------------------------------------------
 
-FILE* g_log_file = nullptr;
+// A raw file handle, not a FILE*: the worker outlives the C runtime's shutdown,
+// and writing through a FILE* whose lock was already destroyed was the crash at
+// exit. The worker does its own batching, so stdio buffering added nothing.
+static HANDLE g_log_file = INVALID_HANDLE_VALUE;
+
+static void write_file(const char* data, size_t size) {
+    if (g_log_file == INVALID_HANDLE_VALUE) return;
+    DWORD written;
+    WriteFile(g_log_file, data, (DWORD)size, &written, nullptr);
+}
 
 // Fully LOCK-FREE MPMC ring (Vyukov bounded queue). The game thread NEVER takes a
 // lock and NEVER allocates: it CAS-claims a slot, vsnprintf+memcpy into it, and
@@ -97,7 +106,8 @@ static inline void ring_push(const char* buf, size_t n) {
 }
 
 static void log_worker() {
-    static std::vector<char> batch;              // reused; no per-drain alloc
+    // Reused, and never destroyed for the same reason as the raw file handle.
+    std::vector<char>& batch = *new std::vector<char>;
     while (g_log_running.load(std::memory_order_relaxed) ||
            g_read.load(std::memory_order_relaxed) != g_write.load(std::memory_order_relaxed)) {
         batch.clear();
@@ -114,7 +124,7 @@ static void log_worker() {
 
         bool wrote = !batch.empty();
         if (wrote) {
-            if (g_log_file) fwrite(batch.data(), 1, batch.size(), g_log_file);
+            write_file(batch.data(), batch.size());
             if (g_log_console) fwrite(batch.data(), 1, batch.size(), stdout);
         }
         uint64_t dropped = g_dropped.exchange(0, std::memory_order_relaxed);
@@ -122,11 +132,11 @@ static void log_worker() {
             char w[96];
             int wn = snprintf(w, sizeof w, "[log] !! dropped %llu lines (ring full)\n",
                               (unsigned long long)dropped);
-            if (g_log_file) fwrite(w, 1, wn, g_log_file);
+            write_file(w, (size_t)wn);
             if (g_log_console) fwrite(w, 1, wn, stdout);
             wrote = true;
         }
-        if (wrote) { if (g_log_file) fflush(g_log_file); if (g_log_console) fflush(stdout); }
+        if (wrote) { if (g_log_console) fflush(stdout); }
         else       { Sleep(1); }                 // idle: nothing to drain
     }
 }
@@ -141,12 +151,8 @@ void open_log_file(const char* path) {
     }
 
     g_log_console = (getenv("SQUIROLL_LOG_CONSOLE") != nullptr);
-    g_log_file = fopen(path, "w");
-    if (g_log_file) {
-        // Fully buffered — the worker thread fflush()es after each drain,
-        // so a crash loses at most one un-drained batch.
-        setvbuf(g_log_file, nullptr, _IOFBF, 1 << 16);
-    }
+    g_log_file = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
 
     g_log_running.store(true);
@@ -181,11 +187,8 @@ void log_crash_drain() {
         LogSlot& s = g_ring[pos & RING_MASK];
         uint64_t seq = s.seq.load(std::memory_order_acquire);
         if ((int64_t)(seq - (pos + 1)) != 0) continue;   // not published
-        if (g_log_file) fwrite(s.text, 1, s.len, g_log_file);
-        fwrite(s.text, 1, s.len, stdout);
+        write_file(s.text, s.len);
     }
-    if (g_log_file) fflush(g_log_file);
-    fflush(stdout);
 }
 
 // Format on the calling thread (stack buffer), publish to the lock-free ring.

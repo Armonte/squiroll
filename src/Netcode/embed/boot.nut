@@ -109,18 +109,10 @@ function OverrideCSSForAutoConnect() {
         // GekkoGameSession is created at Round_Fight by pre_arm_poll;
         // the game then holds at fight-frame-0 until the handshake
         // completes (SessionStarted). gekko never rolls back the intro.
-        local gk_port_base = ::setting.network.peer_port;
-        local local_port  = ::network.is_client ? gk_port_base + 11 : gk_port_base + 10;
-        local remote_port = ::network.is_client ? gk_port_base + 10 : gk_port_base + 11;
-
         ::print("[squiroll boot] dual: vs.Initialize (intro runs vanilla); "
-                + "watch_for_fight_dual local=" + local_port
-                + " remote=" + remote_port + " idx=" + our_slot
-                + " ip=" + ::setting.network.peer_ip + "\n");
+                + "watch_for_fight_dual idx=" + our_slot + "\n");
         ::vs.Initialize(param);
-        ::setting.network.gekko_watch_for_fight_dual(local_port, remote_port,
-                                                     our_slot,
-                                                     ::setting.network.peer_ip);
+        ::setting.network.gekko_watch_for_fight_dual(our_slot);
     };
 }
 
@@ -131,6 +123,10 @@ function Initialize() {
     // Squirrel-side state serializer for GekkoNet save/load. Wires
     // ::__gekko_state.{save_battle,load_battle,ser,deser,load_into}.
     ::manbow.CompileFile("squiroll/gekko_state.nut", this.getroottable());
+
+    if (::setting.misc.hidden_run) {
+        ::sound.SetVolumeMaster(0);
+    }
 
     local skip_intro = ::setting.misc.skip_intro;
     local skip_to_battle = false;
@@ -176,6 +172,13 @@ function Initialize() {
 
             ::loop.Begin(this);
             ::print("[squiroll boot] state machine running\n");
+            return;
+        }
+
+        if (auto_connect == "menu_host" || auto_connect == "menu_join") {
+            ::menu.title.Initialize();
+            ::menu.network.Initialize();
+            ::manbow.CompileFile("squiroll/test_driver.nut", {});
             return;
         }
 

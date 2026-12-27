@@ -16,6 +16,7 @@ gauge <- {};
 ::manbow.CompileFile("data/actor/status/combo.nut", this);
 ::manbow.CompileFile("data/actor/status/bgm_title.nut", this);
 game_mode <- -1;
+ending <- 0; // 1 once the fade out of the match has begun; gekko_bridge ends rollback on it
 modifiers <- {};
 class InitializeParam {
 	game_mode = 1;
@@ -302,10 +303,12 @@ function Release() {
 }
 
 function Begin(){
+	ending = 0;
 	foreach(modifier in modifiers)if(modifier.task)modifier.task.Begin();
 }
 
 function End() {
+	ending = 1;
 	::sound.StopBGM(500);
 	::loop.EndWithFade();
 }

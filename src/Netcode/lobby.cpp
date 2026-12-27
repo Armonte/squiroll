@@ -27,6 +27,7 @@
 #include "log.h"
 #include "netcode.h"
 #include "lobby.h"
+#include "net_tunnel.h"
 #include "discord.h"
 
 #define ZNET_SIZE_OPTIMIZE_PRINTS 1
@@ -281,6 +282,7 @@ void abandon_punch_socket() {
 
 // EXE hook, overrides ref count
 int WSAAPI close_punch_socket(SOCKET s) {
+    net_tunnel::socket_closed(s);
     if (s != INVALID_SOCKET) {
         std::lock_guard<SpinLock> lock(punch_lock);
 

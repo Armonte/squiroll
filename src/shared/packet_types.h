@@ -45,6 +45,7 @@ enum PacketType : uint8_t {
     PACKET_TYPE_PUNCH_DELAY_PING = 0x89, // 137
     PACKET_TYPE_PUNCH_DELAY_PONGA = 0x8A, // 138
     PACKET_TYPE_PUNCH_DELAY_PONGB = 0x8B, // 139
+    PACKET_TYPE_ROLLBACK = 0x8C, // 140 GekkoNet traffic between the two players, see net_tunnel.h
 };
 
 struct PacketLayout {

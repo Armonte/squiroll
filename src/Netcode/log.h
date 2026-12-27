@@ -82,7 +82,6 @@ void patch_throw_logs();
 
 // File mirror of stdout; opened by open_log_file in common_init. Exposed so
 // plugin.cpp can install a Squirrel print func that also fans out to it.
-extern FILE* g_log_file;
 void open_log_file(const char* path);
 // Drain the buffered log + console sinks. Call once per frame, never
 // per log line — per-line flushing is what stalled the game.

@@ -92,7 +92,7 @@ function Disconnect( scene = true ) {
 		::loop.Fade(function () {
 			if (::network.IsActive()) {
 				::network.Terminate();
-				//::loop.End(::netplay);
+				::loop.End(::menu.network);
 			}
 		});
 	}else::network.Terminate();
@@ -111,7 +111,8 @@ GetDelay <- @()func_get_delay();
 // netplay.WaitInLobby/SearchInLobby -> Server.Open/Client.Join directly.
 function StartupServer(port,mode) {
 	local srv = ::netplay.Server();
-	return srv.Open(port, mode, (mode & 1) != 0);
+	// mode 1 = ask the lobby server for this PC's public address (direct host)
+	return srv.Open(port, mode, false);
 }
 
 function StartupClient(addr,port,mode) {

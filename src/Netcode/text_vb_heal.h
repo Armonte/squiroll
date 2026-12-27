@@ -22,9 +22,11 @@
 // forward render of a String, validate its stream pointer against the
 // registry. If it is stale (rewound), RE-ADOPT the newest live node this String
 // allocated (no leak, no realloc) or, failing that, drop the pointer and force
-// a reallocation. Registry lives on the DLL heap; never snapshotted.
+// a reallocation. The destructor gets the same check before it drops its
+// reference. Registry lives on the DLL heap; never snapshotted.
 // ============================================================================
 namespace text_vb_heal {
 void install();   // after the th155 image is loaded; idempotent
+void log_stats(); // one line of counters
 }
 #endif

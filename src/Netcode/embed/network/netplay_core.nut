@@ -1,3 +1,7 @@
+// Both players must run the same rollback build or the match uses delay netcode.
+// Bump together with TUNNEL_VERSION in net_tunnel.cpp.
+ROLLBACK_PROTOCOL <- 1;
+
 class Server extends ::manbow.NetworkServer {
     Reply = {
         Yes = @(){
@@ -38,7 +42,10 @@ class Server extends ::manbow.NetworkServer {
                     allow_watch = request.allow_watch
                     // [#44] the connecting client's netcode want (absent on a
                     // vanilla peer -> treated as false -> delay, cross-play ok).
-                    rollback_wanted = ("rollback_wanted" in request) ? request.rollback_wanted : false
+                    // Builds from before ROLLBACK_PROTOCOL open their own socket
+                    // and cannot talk to this one, so they get delay too.
+                    rollback_wanted = ("rollback_wanted" in request) && request.rollback_wanted
+                        && ("rollback_protocol" in request) && request.rollback_protocol == ::netplay.ROLLBACK_PROTOCOL
                 };
                 ::print("[#44] host got connection request: req_has_rollback_wanted=" + ("rollback_wanted" in request) + " val=" + ::network.request.rollback_wanted + "\n");
                 reply.name = ::config.network.player_name;
@@ -92,7 +99,13 @@ class Server extends ::manbow.NetworkServer {
         ::network.Initialize();
         ::network.client_num = 2;
         ::network.inst_connect = this;
-        Init(port,::network.client_num); if (mode & 1 && ::LOBBY.GetNetworkState() == 2)::punch.init_wait(); return true; 
+        if (!Init(port,::network.client_num)) {
+            ::print("cannot listen on port " + port + "\n");
+            ::network.inst_connect = null;
+            return false;
+        }
+        if (mode & 1 && ::LOBBY.GetNetworkState() == 2)::punch.init_wait();
+        return true;
     }
 
     function HandleRequest(id,request) {
@@ -154,10 +167,7 @@ class Server extends ::manbow.NetworkServer {
             // lockstep (the while(SyncInput()) gate in loop.nut).
             // [#44] arm on the negotiated result, not the raw config flag.
             if (::network.use_rollback) {
-                local gk_port_base = ::setting.network.peer_port;
-                ::setting.network.gekko_watch_for_fight_dual(
-                    gk_port_base + 10, gk_port_base + 11, 0,
-                    ::setting.network.peer_ip);
+                ::setting.network.gekko_watch_for_fight_dual(0);
             }
             ::menu.network.Suspend();
             ::menu.character_select.Initialize(1);
@@ -170,7 +180,7 @@ class Server extends ::manbow.NetworkServer {
         ::LOBBY.Connect("","","", ::config.network.lobby_name, ::config.network.lobby_name);
         ::netplay.user_state = ::LOBBY.WAIT_INCOMMING;
         ::LOBBY.SetLobbyUserState(::netplay.user_state);
-        Open(::config.network.hosting_port,0); 
+        Open(::config.network.hosting_port,0,false);
     }
 };
 
@@ -186,6 +196,7 @@ class Client extends ::manbow.NetworkClient {
             // [#44] this peer's netcode preference. Source is gekko_enabled for
             // now; #45's per-match menu pick overrides it. The host ANDs it.
             rollback_wanted = ::setting.network.gekko_enabled
+            rollback_protocol = ::netplay.ROLLBACK_PROTOCOL
         }
         Afk = @(){message = "afk"}
         Cancel = @(){message = "nvm"}
@@ -303,13 +314,14 @@ class Client extends ::manbow.NetworkClient {
         if (mode & 2 && ::LOBBY.GetNetworkState() == 2)::punch.init_connect(addr, port);
         if (!Init(0,::network.client_num)) {
             ::network.inst = null;
-            this = null;
+            return false;
         }
         
         ::network.host_ip = addr+":"+port;
         ::network.inst_connect = this;
         ::print(::format("Send Connection request to %s\n",::network.host_ip));
         Connect(addr,port,Reply.Connect(mode));
+        return true;
     }
 
     function MatchAccepted(reply) {
@@ -349,10 +361,7 @@ class Client extends ::manbow.NetworkClient {
             // ROLLBACK (real-flow arm, client = slot 1): arm the gekko watch on
             // the negotiated result. See the host-side note in AcceptMatch.
             if (::network.use_rollback) {
-                local gk_port_base = ::setting.network.peer_port;
-                ::setting.network.gekko_watch_for_fight_dual(
-                    gk_port_base + 11, gk_port_base + 10, 1,
-                    ::setting.network.peer_ip);
+                ::setting.network.gekko_watch_for_fight_dual(1);
             }
             ::menu.network.Suspend();
             ::menu.character_select.Initialize(1);
@@ -360,12 +369,12 @@ class Client extends ::manbow.NetworkClient {
     }
 
     function HostAFK() {
-        SendToParent(AFK());
+        SendToParent(Reply.Afk());
         ::network.Terminate();
     }
 
     function CancelRequest() {
-        SendToParent(CANCEL());
+        SendToParent(Reply.Cancel());
         ::network.Terminate();
         ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
         ::netplay.user_state = ::LOBBY.NO_OPERATION;

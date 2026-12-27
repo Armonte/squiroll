@@ -29,6 +29,7 @@ namespace fs = std::filesystem;
 #include "lobby.h"
 #include "sq_debug.h"
 #include "gekko_bridge.h"
+#include "hidden_run.h"
 #include "render_arena.h"
 #include "render_slot.h"
 #include "discord.h"
@@ -718,34 +719,11 @@ extern "C" {
                     sq_setbool(v, _SC("hide_wip"), get_hide_wip_enabled());
                     sq_setbool(v, _SC("skip_intro"), get_skip_intro_enabled()); // This isn't a function because it only runs once anyway
                     sq_setbool(v, _SC("skip_to_battle"), get_skip_to_battle_enabled());
+                    sq_setbool(v, _SC("hidden_run"), hidden_run::enabled());
                 });
                 sq_createtable(v, _SC("network"),[](HSQUIRRELVM v){
                     sq_setfunc(v, _SC("update_consts"), update_network_constants);
                     set_network_constants(v);
-                    // gekko_init(local_port, remote_port, local_idx, remote_ip)
-                    // Starts the GekkoNet rollback session. Call from
-                    // boot.nut once auto_connect's CSS override has fired
-                    // vs.Initialize on both sides.
-                    sq_setfunc(v, _SC("gekko_init"), [](HSQUIRRELVM v) -> SQInteger {
-                        SQInteger local_port, remote_port, local_idx;
-                        const SQChar* remote_ip;
-                        if (sq_gettop(v) != 5 ||
-                            SQ_FAILED(sq_getinteger(v, 2, &local_port)) ||
-                            SQ_FAILED(sq_getinteger(v, 3, &remote_port)) ||
-                            SQ_FAILED(sq_getinteger(v, 4, &local_idx)) ||
-                            SQ_FAILED(sq_getstring(v, 5, &remote_ip))
-                        ) {
-                            return sq_throwerror(v,
-                                "Invalid arguments, expected: "
-                                "<local_port:int> <remote_port:int> "
-                                "<local_idx:int> <remote_ip:string>");
-                        }
-                        bool ok = gekko_bridge::init(
-                            (uint16_t)local_port, (uint16_t)remote_port,
-                            (uint8_t)local_idx, remote_ip);
-                        sq_pushbool(v, ok ? SQTrue : SQFalse);
-                        return 1;
-                    });
                     // gekko_watch_for_fight_solo() — single-process stress
                     // session. boot.nut calls this AFTER vs.Initialize so
                     // the intro runs vanilla; the GekkoStressSession is
@@ -754,27 +732,20 @@ extern "C" {
                         gekko_bridge::watch_for_fight_solo();
                         return 0;
                     });
-                    // gekko_watch_for_fight_dual(local_port, remote_port,
-                    // local_idx, remote_ip) — dual netplay. boot.nut calls
+                    // gekko_watch_for_fight_dual(local_idx) — netplay over the
+                    // game's own connection. netplay_core.nut and boot.nut call
                     // this AFTER vs.Initialize; the GekkoGameSession is
                     // created when battle.state hits Round_Fight.
                     sq_setfunc(v, _SC("gekko_watch_for_fight_dual"), [](HSQUIRRELVM v) -> SQInteger {
-                        SQInteger local_port, remote_port, local_idx;
-                        const SQChar* remote_ip;
-                        if (sq_gettop(v) != 5 ||
-                            SQ_FAILED(sq_getinteger(v, 2, &local_port)) ||
-                            SQ_FAILED(sq_getinteger(v, 3, &remote_port)) ||
-                            SQ_FAILED(sq_getinteger(v, 4, &local_idx)) ||
-                            SQ_FAILED(sq_getstring(v, 5, &remote_ip))
+                        SQInteger local_idx;
+                        if (sq_gettop(v) != 2 ||
+                            SQ_FAILED(sq_getinteger(v, 2, &local_idx)) ||
+                            local_idx < 0 || local_idx > 1
                         ) {
                             return sq_throwerror(v,
-                                "Invalid arguments, expected: "
-                                "<local_port:int> <remote_port:int> "
-                                "<local_idx:int> <remote_ip:string>");
+                                "Invalid arguments, expected: <local_idx:int 0=host 1=client>");
                         }
-                        gekko_bridge::watch_for_fight_dual(
-                            (uint16_t)local_port, (uint16_t)remote_port,
-                            (uint8_t)local_idx, remote_ip);
+                        gekko_bridge::watch_for_fight_dual((uint8_t)local_idx);
                         return 0;
                     });
                     sq_setfunc(v, _SC("gekko_shutdown"), [](HSQUIRRELVM v) -> SQInteger {

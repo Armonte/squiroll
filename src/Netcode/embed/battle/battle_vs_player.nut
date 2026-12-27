@@ -17,6 +17,7 @@ function Pause()
 
 function Begin()
 {
+	this.ending = 0;
 	this.Round_Begin();
 }
 

@@ -55,6 +55,20 @@ struct BoostSockAddr {
     }
 };
 
+static inline bool same_endpoint(BoostSockAddr& a, BoostSockAddr& b) {
+    if (a.addr.si_family != b.addr.si_family) return false;
+    switch (a.addr.si_family) {
+        case AF_INET:
+            return a.addr_v4().sin_port == b.addr_v4().sin_port &&
+                   a.addr_v4().sin_addr.s_addr == b.addr_v4().sin_addr.s_addr;
+        case AF_INET6:
+            return a.addr_v6().sin6_port == b.addr_v6().sin6_port &&
+                   !memcmp(&a.addr_v6().sin6_addr, &b.addr_v6().sin6_addr, sizeof(IN6_ADDR));
+        default:
+            return false;
+    }
+}
+
 static inline bool addr_is_lobby(BoostSockAddr& addr) {
     return addr_is_lobby(&addr.addr_any(), addr.length());
 }
@@ -63,6 +77,7 @@ static inline bool addr_is_lobby(BoostSockAddr& addr) {
 // moved to input_session_layout.h so gekko_bridge.cpp can dereference into
 // them. The UDP structs below stay here — they're only used by this TU.
 #include "input_session_layout.h"
+#include "net_tunnel.h"
 
 // size: 0x4
 struct UDPInnerB {
@@ -419,6 +434,19 @@ void thisfastcall packet_parser_hook(
 
     recvfrom_log(packet_raw, packet_size, &self->recv_addr.addr_any(), self->recv_addr.length());
 
+    if (packet_size > 0 && packet_raw->type == PACKET_TYPE_ROLLBACK) {
+        net_tunnel::receive(&self->recv_addr.addr_any(), self->recv_addr.length(), (const uint8_t*)packet_raw, packet_size);
+        return;
+    }
+    if (packet_size > 0 && packet_raw->type <= PACKET_TYPE_19) {
+        const sockaddr* from = &self->recv_addr.addr_any();
+        const int from_len = self->recv_addr.length();
+        if (same_endpoint(self->parent.addr, self->recv_addr))
+            net_tunnel::note_peer(self->socket, from, from_len, true);
+        else if (self->child_array_size > 0 && same_endpoint(self->child_array[0].addr, self->recv_addr))
+            net_tunnel::note_peer(self->socket, from, from_len, false);
+    }
+
     // [vhb] vanilla heartbeat visibility: per-second histogram of received
     // packet types on this UDP socket (5 = parent ping, 6 = child ping, 0/1 =
     // pongs, 0x12/0x13 = data). The engine's UDP thread disconnects after 10
@@ -751,7 +779,20 @@ void thiscall SetLocalInput_hook(ManbowNetworkInputSession* self, void* local_in
     block_new_button_presses = false;
 }
 
+// SQUIROLL_AUTOPILOT=1 (tests): tap A through the network menus. The fight
+// itself is driven by SQUIROLL_FAKE_INPUT.
+static uint16_t autopilot_input() {
+    static const bool on = [] {
+        char v[4] = {};
+        return GetEnvironmentVariableA("SQUIROLL_AUTOPILOT", v, sizeof(v)) && v[0] == '1';
+    }();
+    if (!on) return 0;
+    static uint32_t writes = 0;
+    return (++writes % 24) < 3 ? INPUT_B0 : 0;
+}
+
 void thiscall WriteSingleInput_hook(TF4InputRecorderDevice* self, uint16_t input) {
+    input |= autopilot_input();
     if (block_new_button_presses)
         input &= ~INPUT_BUTTONS;
     last_nonlag_local_input = input | lag_frame_input;

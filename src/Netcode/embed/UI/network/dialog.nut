@@ -120,3 +120,32 @@ function Prompt() {
         obj.text.Set(str);
     }
 }
+
+// Status of a pending host / join / watch by address.
+function Direct() {
+    obj.text <- ::UI.Text({
+        str = ""
+        dx = @()(-width * sx / 2)
+        dy = @()(-height / 2 - 8)
+    });
+    Update = function() {
+        local items = ::menu.network.item_table.current();
+        switch (::netplay.direct) {
+            case "host":
+                local str = items.wait_incomming[0] + " (" + ::config.network.hosting_port + ")";
+                if (!::setting.network.hide_ip && ::punch.ip_available())str = items.wait_incomming[0] + " " + ::punch.get_ip();
+                if (str != obj.text.str)obj.text.Set(str);
+                return;
+            case "join":
+            case "watch":
+                local str = items[::netplay.direct == "join" ? "connect" : "connect_watch"][0];
+                if (str != obj.text.str)obj.text.Set(str);
+                return;
+        }
+        Terminate();
+        ::loop.DeleteTask(this);
+        local error = ::netplay.direct_error;
+        ::netplay.direct_error = null;
+        if (error)::Dialog(0, error);
+    };
+}

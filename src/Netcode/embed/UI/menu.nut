@@ -182,7 +182,7 @@ function Create(...) {
 
         is_suspend = false;
         ::sound.PlayBGM(::savedata.GetTitleBGMID());
-        if (::network.return_code == 0)::dialog(0, ::menu.common.GetMessageText("disconnect"));
+        if (::network.return_code == 0)::Dialog(0, ::menu.common.GetMessageText("disconnect"));
 
         ::network.Terminate();
         Update = UpdateMain;

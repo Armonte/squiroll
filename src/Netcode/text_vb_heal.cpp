@@ -37,39 +37,47 @@ static SafetyHookInline g_h_update{};
 static SafetyHookInline g_h_store{};
 static SafetyHookInline g_h_release{};
 
+static uint32_t g_n_stale_draw = 0, g_n_stale_dtor = 0, g_n_adopted = 0;
+
+// Make the String's stream pointers agree with the registry. The String lives in
+// the arenas and is rewound; the vertex-buffer node is not. After a rollback the
+// String can therefore name a node that was already released (and that another
+// String may own by now), or no longer name the one it allocated in a frame that
+// was undone. Only a String at this address can own a node registered to it, so
+// that node is taken back; with none, the stale pointers are dropped.
+static bool heal_stream(uint8_t* self, uint32_t* stale_count) {
+    void*& obj  = *(void**)(self + OFF_STREAM_OBJ);
+    void*& ctrl = *(void**)(self + OFF_STREAM_CTRL);
+    RegLock rl;
+    auto ow = g_owner.find(self);
+    void* own = ow != g_owner.end() ? ow->second : nullptr;
+    if (own && !g_nodes.count(own)) own = nullptr;
+    if (ctrl == own && obj == (own ? (uint8_t*)own + 12 : nullptr)) return false;
+    if (ctrl) ++*stale_count;
+    if (own)  ++g_n_adopted;
+    if (g_log_quota > 0) { --g_log_quota;
+        log_printf("[vbheal] String %p %s: stream %p -> %p f=%d rb=%d\n", self,
+                   stale_count == &g_n_stale_dtor ? "destroyed" : "drawn", ctrl, own,
+                   gekko_bridge::g_trace_frame, gekko_bridge::g_trace_rb); }
+    ctrl = own;
+    obj  = own ? (uint8_t*)own + 12 : nullptr;
+    *(uint32_t*)(self + OFF_STREAM_CAP) = own ? g_nodes[own].cap : 0;
+    return true;
+}
+
+// Manbow::String::~String (0x65440) drops the stream reference. With a stale
+// pointer that is one Release too many on a buffer some other String owns: the
+// D3D driver then frees it twice and Windows stops the process (0xC0000374).
+static SafetyHookInline g_h_dtor{};
+static void thiscall dtor_hook(uint8_t* self) {
+    heal_stream(self, &g_n_stale_dtor);
+    g_h_dtor.unsafe_thiscall<void>(self);
+}
+
 // update_renderable_mesh_and_transform(String* this, mat44* world, __int128* row)
 static unsigned int thiscall update_hook(uint8_t* self, int world, void* row) {
-    void* obj  = *(void**)(self + OFF_STREAM_OBJ);
-    void* ctrl = *(void**)(self + OFF_STREAM_CTRL);
-    if (obj || ctrl) {
-        RegLock rl;
-        auto it = g_nodes.find(ctrl);
-        bool ok = it != g_nodes.end() && it->second.owner == self
-               && obj == (uint8_t*)ctrl + 12;
-        if (!ok) {
-            // Stale (rewound) stream. Prefer re-adopting the newest node this
-            // String itself allocated (its own future allocation, leaked by the
-            // rewind); else drop and let the normal path reallocate.
-            auto ow = g_owner.find(self);
-            if (ow != g_owner.end() && g_nodes.count(ow->second)) {
-                void* n = ow->second;
-                *(void**)(self + OFF_STREAM_CTRL)   = n;
-                *(void**)(self + OFF_STREAM_OBJ)    = (uint8_t*)n + 12;
-                *(uint32_t*)(self + OFF_STREAM_CAP) = g_nodes[n].cap;
-                if (g_log_quota > 0) { --g_log_quota;
-                    log_printf("[vbheal] String %p: stale stream ctrl=%p -> re-adopted %p cap=%u\n",
-                               self, ctrl, n, g_nodes[n].cap); }
-            } else {
-                *(void**)(self + OFF_STREAM_CTRL)   = nullptr;
-                *(void**)(self + OFF_STREAM_OBJ)    = nullptr;
-                *(uint32_t*)(self + OFF_STREAM_CAP) = 0;
-                if (g_log_quota > 0) { --g_log_quota;
-                    log_printf("[vbheal] String %p: stale stream ctrl=%p -> dropped, realloc\n",
-                               self, ctrl); }
-            }
-            *(uint8_t*)(self + OFF_DIRTY) = 1;   // GPU contents are from another frame
-        }
-    }
+    if (heal_stream(self, &g_n_stale_draw))
+        *(uint8_t*)(self + OFF_DIRTY) = 1;   // GPU contents are from another frame
     uint8_t* prev = g_cur_string;
     g_cur_string = self;
     unsigned int r = g_h_update.unsafe_thiscall<unsigned int>(self, world, row);
@@ -193,8 +201,15 @@ void install() {
     g_h_store   = safetyhook::create_inline((void*)(0x3A7B0_R), (void*)store_hook_entry);
     g_store_orig = g_h_store ? (void*)g_h_store.trampoline().address() : nullptr;
     g_h_release = safetyhook::create_inline((void*)(0x3AC90_R), (void*)release_hook);
-    log_printf("[vbheal] String vertex-stream heal hooks: update=%d store=%d release=%d\n",
-               (int)(bool)g_h_update, (int)(bool)g_h_store, (int)(bool)g_h_release);
+    g_h_dtor    = safetyhook::create_inline((void*)(0x65440_R), (void*)dtor_hook);
+    log_printf("[vbheal] String vertex-stream heal hooks: update=%d store=%d release=%d dtor=%d\n",
+               (int)(bool)g_h_update, (int)(bool)g_h_store, (int)(bool)g_h_release, (int)(bool)g_h_dtor);
+}
+
+void log_stats() {
+    RegLock rl;
+    log_printf("[vbheal] stale at draw=%u, stale at destroy=%u, taken back=%u, live nodes=%u\n",
+               g_n_stale_draw, g_n_stale_dtor, g_n_adopted, (unsigned)g_nodes.size());
 }
 
 } // namespace text_vb_heal

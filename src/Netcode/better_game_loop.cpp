@@ -14,6 +14,7 @@
 #include "gekko_bridge.h"
 #include "cpp_arena.h"
 #include "render_arena.h"
+#include "hidden_run.h"
 
 // Superluminal markers for debugging frametime spikes
 #define PROFILING 0
@@ -57,6 +58,7 @@ typedef int (*PerformanceAPI_GetAPI_Func)(int inVersion, PerformanceAPI_Function
 #endif
 
 static void set_fullscreen(BOOL fullscreen) {
+    if (fullscreen && hidden_run::enabled()) return;
     if (dxgi_swapchain_desc->Windowed == fullscreen) {
         dxgi_swapchain_desc->Windowed = !fullscreen;
         HRESULT res = (*dxgi_swapchain)->SetFullscreenState(fullscreen, nullptr);

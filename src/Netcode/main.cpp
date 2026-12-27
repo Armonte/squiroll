@@ -3,6 +3,7 @@
 #define _HAS_CXX20 0
 #endif
 
+#include <safetyhook.hpp>
 #include <string.h>
 #include <limits.h>
 #include <string>
@@ -18,6 +19,9 @@
 #include "config.h"
 #include "lobby.h"
 #include "better_game_loop.h"
+#include "hidden_run.h"
+#include "net_optrace.h"
+#include "free_guard.h"
 #include "discord.h"
 #include "RSACache.h"
 #include "live_actors.h"
@@ -251,6 +255,29 @@ static void cdecl parse_command_line(const char* str) {
 
 //static char* launch_str = "th155r.exe";
 
+// WinMain has returned: settings and replays are saved, the window and the D3D
+// device are gone. What is left is the CRT running ~200 static destructors, which
+// walk object pools whose memory the rollback arenas own; closing the game during
+// a match aborted in there (0x82230). The process is ending, so skip them.
+static void cdecl main_exit_hook(int code) {
+    log_flush();
+    ExitProcess((UINT)code);
+}
+
+// The game destroys its script plugins while it shuts down, and its own module
+// loader calls their DllMain directly, so pinning the DLL does not help. Tearing
+// this one down removes the allocator hooks while arena blocks are still being
+// freed (the very next free is one). The process is ending: leave it loaded.
+static SafetyHookInline unload_module_detour{};
+static char thiscall unload_module_hook(void* self) {
+    HMODULE& module = *(HMODULE*)((uint8_t*)self + 4);
+    HMODULE ours = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       (LPCWSTR)(void*)&unload_module_hook, &ours);
+    if (module && module == ours) module = nullptr;
+    return unload_module_detour.unsafe_thiscall<char>(self);
+}
+
 // Initialization code shared by th155r and thcrap use
 // Executes before the start of the process
 bool common_init(
@@ -273,7 +300,8 @@ bool common_init(
     // handler's raw WriteFile). The file log is cheap, crash-survivable, and the
     // ONLY diagnostic window when injected via thcrap (there is no console).
     {
-        if (log_type == LOG_TO_PARENT_CONSOLE || log_type == LOG_TO_SEPARATE_CONSOLES)
+        if (!hidden_run::enabled() &&
+            (log_type == LOG_TO_PARENT_CONSOLE || log_type == LOG_TO_SEPARATE_CONSOLES))
             enable_debug_console(log_type == LOG_TO_PARENT_CONSOLE);
         patch_throw_logs();
         // Tee stdout/stderr into squiroll.log without redirecting them, so
@@ -464,10 +492,19 @@ bool common_init(
     hotpatch_import(IsProcessorFeaturePresent_import_addr, IsProcessorFeaturePresent_hook);
 
     init_better_game_loop();
+    hidden_run::install();
+    net_optrace::install();
+    unload_module_detour = safetyhook::create_inline((void*)(0x127C40_R), (void*)unload_module_hook);
+    hotpatch_call(0x2E1B26_R, main_exit_hook);
+    if (!unload_module_detour) log_printf("[init] !! plugin unload hook failed\n");
+    free_guard::install();
 
 #if ENABLE_DISCORD_INTEGRATION
     int8_t discord_state = get_discord_enabled();
-    if (TST_CONFIG_MAYBE(discord_state)) {
+    if (hidden_run::enabled()) {
+        discord_state = false;
+    }
+    else if (TST_CONFIG_MAYBE(discord_state)) {
         // TODO: Add something to test if discord is actually present
         set_discord_enabled(true);
         discord_state = true;

@@ -893,20 +893,8 @@ static const ExclRange g_excl[] = {
     // tf4_ogg_alloc_shared — operator new shared_ptr<TF4::Ogg>, the Ogg/Vorbis
     // audio decoder object; the audio thread mutates it every frame.
     { 0x16B380u, 0x16B400u },
-    // NOT excluded, but recorded: th155's own network client has objects in
-    // this arena, and they are therefore rewound by every rollback. A crash
-    // record named one directly --
-    //   __purecall: this=34A5E710 vtable=0078B680 region=sim ret=0057770A
-    //   arena block payload=34A5E710 size=16 alloc_rva=00175E4B
-    // with the stack resolving to th155's boost.asio IOCP reactor thread
-    // (boost thread_start -> ref_TF4::UDP_ -> reactor_process_or_initialize ->
-    // iocp_reactor_process_event -> init_NetworkClient_obj_40). That thread is
-    // neither the sim nor a deterministic worker, so the object reached the
-    // arena through the pre-gate window (before set_sim_thread every thread is
-    // admitted). Excluding just that one alloc site {0x175E10,0x175EB9} was
-    // TRIED and did not change the crash rate (5 of 6 runs, same as before), so
-    // it is not the whole story and the exclusion was removed rather than left
-    // in unvalidated -- see the note below about splitting linked structures.
+    // th155's network connection (TF4::UDP + boost.asio) is kept out of the
+    // arena by call scope, not by caller range: see g_net_scope below.
     // NOTE (2026-07-02): do NOT exclude the g_gameloop_scriptapi lazy-init site
     // (0x5161, the 0x14-byte game-loop dispatch signal). Tried: moving the
     // signal OBJECT to the real heap while its connection-list NODES stay in
@@ -926,6 +914,38 @@ static const ExclRange g_excl[] = {
     // sub-region/free-list for render allocs so their churn can't move the sim's
     // nodes. Left out until that's built.
 };
+// NETWORK SCOPE. th155's connection is one linked structure (TF4::UDP, its
+// boost.asio services, the socket, the child table and the pending-receive
+// operation) that the IOCP threads change at any time. While it lived in the
+// arena every rollback rewound it: the pending receive was lost, the game went
+// deaf mid-match (both sides stalled, then timed out) and the IOCP thread could
+// call through a rewound object (the __purecall at alloc_rva=00175E4B).
+// Everything these calls allocate therefore goes to the real heap, as a unit.
+static thread_local int g_net_scope = 0;
+struct NetScope { NetScope() { ++g_net_scope; } ~NetScope() { --g_net_scope; } };
+
+static SafetyHookInline g_h_udp_create{};      // 0x174530 make_shared<TF4::UDP>
+static SafetyHookInline g_h_udp_start{};       // 0x1725D0 vtable +0  (children, port, name)
+static SafetyHookInline g_h_udp_connect{};     // 0x178590 vtable +8  (host, port, data, size)
+static SafetyHookInline g_h_udp_reconnect{};   // 0x1789B0 vtable +C
+
+static void* fastcall udp_create_hook(void* self, void*) {
+    NetScope scope;
+    return g_h_udp_create.unsafe_thiscall<void*>(self);
+}
+static char fastcall udp_start_hook(void* self, void*, uint32_t children, uint32_t port, const char* name) {
+    NetScope scope;
+    return g_h_udp_start.unsafe_thiscall<char>(self, children, port, name);
+}
+static char fastcall udp_connect_hook(void* self, void*, const char* host, uint32_t port, const void* data, uint32_t size) {
+    NetScope scope;
+    return g_h_udp_connect.unsafe_thiscall<char>(self, host, port, data, size);
+}
+static void fastcall udp_reconnect_hook(void* self, void*) {
+    NetScope scope;
+    g_h_udp_reconnect.unsafe_thiscall<void>(self);
+}
+
 static bool caller_excluded(uint32_t abs_caller) {
     uint32_t rva = abs_caller - (uint32_t)base_address;
     for (const ExclRange& e : g_excl)
@@ -957,7 +977,7 @@ static void* cdecl hook_op_new(size_t size) {
         void* p = render_arena::alloc(size);
         if (p) return p;   // OOM -> fall through to the normal path
     }
-    if (g_armed && g_meta) {
+    if (g_armed && g_meta && g_net_scope == 0) {
         uint32_t caller = (uint32_t)(uintptr_t)_ReturnAddress();
         g_opnew_caller = caller;
         // DIAGNOSTIC: tally the residual render/signal allocators (Phase 1).
@@ -1462,6 +1482,12 @@ void install() {
     // install window would corrupt the CRT heap.
     g_h_free   = safetyhook::create_inline((void*)FREE_BASE,    (void*)hook_free);
     g_h_opnew  = safetyhook::create_inline((void*)OPERATOR_NEW, (void*)hook_op_new);
+    g_h_udp_create    = safetyhook::create_inline((void*)(0x174530_R), (void*)udp_create_hook);
+    g_h_udp_start     = safetyhook::create_inline((void*)(0x1725D0_R), (void*)udp_start_hook);
+    g_h_udp_connect   = safetyhook::create_inline((void*)(0x178590_R), (void*)udp_connect_hook);
+    g_h_udp_reconnect = safetyhook::create_inline((void*)(0x1789B0_R), (void*)udp_reconnect_hook);
+    if (!g_h_udp_create || !g_h_udp_start || !g_h_udp_connect || !g_h_udp_reconnect)
+        log_printf("[cpp_arena] !! network scope hooks failed: rollback would rewind the connection\n");
     g_h_malloc = safetyhook::create_inline((void*)MALLOC_FN,    (void*)hook_malloc);
     g_h_bthreadex = safetyhook::create_inline((void*)BEGINTHREADEX,
                                               (void*)hook_beginthreadex);

@@ -44,8 +44,8 @@ struct GekkoSession;
 namespace gekko_bridge {
 
 // Lifecycle (call from common_init, after Squirrel + Netcode are up).
-bool init(uint16_t local_port, uint16_t remote_port,
-          uint8_t local_player_idx, const char* remote_ip);
+// Rides the game's own connection to the opponent (net_tunnel.h).
+bool init(uint8_t local_player_idx);
 // Single-process stress session: a GekkoStressSession with both players
 // local and no networking. It rolls back `check_distance` frames every
 // frame, so the full save/load path is exercised hard in one instance —
@@ -59,10 +59,10 @@ bool init_solo();
 // pre_arm_poll() watches battle.state and creates the gekko session the
 // instant Round_Fight begins — so gekko frame 0 is fight frame 0 and the
 // rollback never touches the intro. _solo arms a GekkoStressSession (no
-// handshake); _dual arms a GekkoGameSession with the given peer params.
+// handshake); _dual arms a GekkoGameSession against the connected opponent
+// (local_idx 0 = host, 1 = client).
 void watch_for_fight_solo();
-void watch_for_fight_dual(uint16_t local_port, uint16_t remote_port,
-                          uint8_t local_idx, const char* remote_ip);
+void watch_for_fight_dual(uint8_t local_idx);
 void pre_arm_poll();
 
 void shutdown();

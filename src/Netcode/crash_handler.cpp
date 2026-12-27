@@ -8,6 +8,7 @@
 #include "log.h"
 #include "util.h"      // base_address — needed by the clguard VEH path
 #include "cpp_arena.h" // describe_block — crash-time arena attribution
+#include "net_optrace.h"
 
 // Zydis — used by the universal NULL-deref skip in the VEH.
 #define ZYAN_NO_LIBC
@@ -601,6 +602,7 @@ FF_HOOK(4, "abort")
 // the exact vtable call site are captured before the abort path runs.
 static void* g_purecall_orig = nullptr;
 static void __cdecl purecall_log(uint32_t ecx, uint32_t ret) {
+    net_optrace::dump();
     crash_logf("\r\n==== __purecall: this=%08X vtable=%08X region=%s ret=%08X f=%d rb=%d ====\r\n",
                ecx, (ecx >= 0x10000 && !IsBadReadPtr((void*)(uintptr_t)ecx, 4)) ? *(uint32_t*)(uintptr_t)ecx : 0,
                cpp_arena::region_of((const void*)(uintptr_t)ecx),

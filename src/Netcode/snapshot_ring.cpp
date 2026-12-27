@@ -413,8 +413,39 @@ static void hist_dump() {
     g_hist_frames = 0;
 }
 
+// A later match (or round) starts its frame count over on arenas that moved on
+// without captures. Every buffer from the first arm is kept; only what they hold
+// is replaced: no slot holds a frame, the mirror equals the live arenas, and the
+// write watch starts clean. Without this a rollback in the second match reversed
+// it onto pages of the first.
+static void rebase() {
+    LARGE_INTEGER fr, t0, t1; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&t0);
+    for (Slot& S : g_ring) {
+        S.frame = -1;
+        S.sblob_len = 0;
+        for (int a = 0; a < NARENA; ++a) S.dn[a] = 0;
+    }
+    for (uint32_t i = 0; i < g_pool_pages; ++i) g_pool_free[i] = g_pool_pages - 1 - i;
+    g_pool_nfree = g_pool_pages;
+    for (int a = 0; a < NARENA; ++a) {
+        Arena& A = g_ar[a];
+        if (!A.size) continue;
+        // Cannot run dry: the pool holds every arena page plus the ring's share.
+        for (uint32_t pg = 0; pg < A.npages; ++pg) A.mirror_pg[pg] = pool_take();
+        ResetWriteWatch(A.base, A.size);
+        for (uint32_t pg = 0; pg < A.npages; ++pg) {
+            memcpy(pool_page(A.mirror_pg[pg]), A.base + (size_t)pg * PAGE, PAGE);
+            if (g_want_raw_cs) A.phash[pg] = hash_page(A.base + (size_t)pg * PAGE);
+        }
+    }
+    g_cur = -1;
+    QueryPerformanceCounter(&t1);
+    log_printf("[snapshot_ring] new baseline for this match (%u ms)\n",
+               (uint32_t)((t1.QuadPart - t0.QuadPart) * 1000 / fr.QuadPart));
+}
+
 void arm() {
-    if (g_armed) return;
+    if (g_armed) { rebase(); return; }
 
     // tf4 arenas 3/4 are optional — registered only if tf4_arena intercepted
     // both pools (early enough, not disabled). Otherwise size 0 -> every loop

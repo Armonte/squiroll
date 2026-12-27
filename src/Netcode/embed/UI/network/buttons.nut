@@ -34,6 +34,7 @@ class Matchmaking extends ::UI.Menu.Entry {
                     anime.highlight.Reset();
                     btn.state = 1;
                     btn.elem.label.Set(item_table.current().cancel_match[0]);
+                    ::network.local_device_id = ::input_all.GetLastDevice();
                     ::netplay.BeginMatchmaking(btn.elem.val.cursor.val,btn.host);
                     btn = null;
                 };
@@ -165,9 +166,82 @@ class Open extends Matchmaking {
 //    }
 //}
 
-class Host extends ::UI.Menu.Struct.Label {}
-class Connect extends ::UI.Menu.Struct.Label {}
-class Watch extends ::UI.Menu.Struct.Label {}
+// Host / join / watch by address. A second press cancels the pending one.
+class Direct extends ::UI.Menu.Struct.Label {
+    kind = null;
+    shown = false;
+
+    function Pending() { return ::netplay.direct == kind; }
+
+    function Update() {
+        local pending = Pending();
+        if (pending != shown) {
+            shown = pending;
+            elem.label.Set(item_table.current()[pending ? "cancel_match" : str_label][0]);
+        }
+        base.Update();
+    }
+
+    function OnClick() {
+        if (lock)return;
+        if (Pending())return ::netplay.CancelDirect();
+        if (::netplay.IsBusy())return ::sound.PlaySE("sys_invalid");
+        ::network.local_device_id = ::input_all.GetLastDevice();
+        Start();
+    }
+
+    // Accepts "address" or "address:port".
+    function AskAddress(watch) {
+        local cfg = ::config.network;
+        local text = cfg.target_host + ":" + cfg.target_port;
+        local copied = ::network.GetIPAddress(::manbow.GetClipboardString() + "");
+        if (copied != "")text = copied;
+        ::Dialog(2, item_table.current().input_address[0], function(ret) {
+            if (!ret)return;
+            local target = ::UI.Network.Buttons.ParseAddress(ret);
+            if (!target)return ::Dialog(0, "Enter an address such as 192.0.2.1:10800");
+            ::UI.Network.Buttons.Join(target.host, target.port, watch);
+        }, text);
+    }
+}
+
+class Host extends Direct {
+    kind = "host";
+    function Start() { ::UI.Network.Buttons.StartHost(); }
+}
+
+class Connect extends Direct {
+    kind = "join";
+    function Start() { AskAddress(false); }
+}
+
+class Watch extends Direct {
+    kind = "watch";
+    function Start() { AskAddress(true); }
+}
+
+function ParseAddress(text) {
+    text = strip(text);
+    local port = 10800;
+    local colon = text.find(":");
+    if (colon != null) {
+        try port = text.slice(colon + 1).tointeger()
+        catch(e) return null;
+        text = strip(text.slice(0, colon));
+    }
+    if (text == "" || port < 1 || port > 65535)return null;
+    return {host = text, port = port};
+}
+
+function StartHost() {
+    if (::netplay.Host())::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Direct);
+    else ::Dialog(0, "Port " + ::config.network.hosting_port + " is already in use.");
+}
+
+function Join(host, port, watch) {
+    if (::netplay.ConnectDirect(host, port, watch))::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Direct);
+    else ::Dialog(0, "Could not open a connection.");
+}
 
 class Status extends ::UI.Menu.Struct.Label {
     function Initialize() {

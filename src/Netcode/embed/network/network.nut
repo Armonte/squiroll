@@ -84,3 +84,10 @@ local Ptr = @(i)::UI.Config.VanillaPTR(::config.network,i);
 //    else mutex.matchmaking.Lock();
 //    u();
 //}
+
+// Leaving the menu gives up a pending connection by address.
+local terminate_menu = Terminate;
+function Terminate() {
+    ::netplay.CancelDirect();
+    terminate_menu.call(this);
+}

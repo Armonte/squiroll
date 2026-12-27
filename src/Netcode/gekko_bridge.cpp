@@ -19,6 +19,9 @@
 #include "gekko_bridge.h"
 #include "patch_utils.h"
 #include "netcode.h"
+#include "net_tunnel.h"
+#include "free_guard.h"
+#include "text_vb_heal.h"
 #include "input_session_layout.h"
 #include "util.h"
 #include "log.h"
@@ -1261,6 +1264,16 @@ static int   g_lockstep_delay = -1;       // local delay we raised to for lockst
 static int   g_seam_leave_f   = -1;       // sim frame the round left state 8
 static int   g_roundend_latch_last = 0;   // the latch frame, for the seam-length log
 static bool  g_between_rounds = false;    // window restored, waiting for Round_Fight
+// MATCH END. battle.End() starts a 30-frame fade whose last frame destroys the
+// battle scene. Nothing may roll back across that, so both peers stop on the
+// same sim frame while the fade is still running: MATCH_END_TAIL frames after
+// the (confirmed) frame that started it. The tail covers the furthest a peer can
+// have queued inputs before learning that the match ended (prediction window +
+// input delay). Then the session closes and the delay netcode carries the rest
+// of the fade, character select and the rematch.
+static constexpr int MATCH_END_TAIL = 12;
+static int   g_matchend_latch = -1;       // sim frame the fade began, -1 = match running
+static bool  g_match_over     = false;    // full teardown once the drain finishes
 static int   g_last_round_fight_f = -1;   // sim frame of the last observed Round_Fight
 // How long the narrowed window stays on AFTER the round leaves state 8. The
 // thing it protects is the round-end effect mass-destroy burst, which starts
@@ -2141,6 +2154,8 @@ void load_state_from_buf(const void* buf, uint32_t len) {
     // disarm frame is always a property of the FINAL (confirmed) timeline.
     if (g_roundend_latch >= 0 && (int32_t)hdr->frame <= g_roundend_latch)
         g_roundend_latch = -1;
+    // Frame F's save is the state AFTER F ran, so F == latch keeps it.
+    if ((int32_t)hdr->frame < g_matchend_latch) g_matchend_latch = -1;
 
     // Arena rollback: roll the big arenas back via snapshot_ring and restore
     // the small sections from that frame's blob. See save_state_to_buf.
@@ -2749,6 +2764,7 @@ static void heap_scan_all(const char* when) {
     }
 }
 void heap_scan_phase(const char* when) {
+    free_guard::scan(when);
     if (heapchk_level() >= 2) heap_scan_all(when);
 }
 
@@ -3385,6 +3401,13 @@ void advance_one_frame() {
                    g_ig_probe2 ? g_ig_probe2[1] : -1,
                    g_ig_probe2 ? g_ig_probe2[2] : -1,
                    g_ig_probe2 ? g_ig_probe2[3] : -1);
+    if (!g_solo && g_session_started && g_matchend_latch < 0) {
+        int ending = 0;
+        if (read_battle_int(_SC("ending"), &ending) && ending) {
+            g_matchend_latch = g_trace_frame;
+            log_printf("[gekko_bridge] match-end fade began at f=%d (rb=%d)\n", g_trace_frame, g_trace_rb);
+        }
+    }
     // DUAL round-end latch (see g_roundend_latch): evaluated INSIDE the
     // deterministic sim so both peers latch the identical gekko frame.
     // PRE-BURST BARRIER (mirrors the solo path): the round-end effect
@@ -3614,6 +3637,7 @@ void advance_one_frame() {
         if ((g_trace_frame % 30) == 0)
             log_printf("[hb] forward f=%d t=%ums\n", g_trace_frame,
                        GetTickCount() - t_start);
+        if ((g_trace_frame % 240) == 239) text_vb_heal::log_stats();
 
         static int exit_frame = -2;
         if (exit_frame == -2) {
@@ -3823,8 +3847,8 @@ static void lag_free(void* p) { std::free(p); }
 static GekkoNetAdapter g_lag_adapter{ lag_send, lag_receive, lag_free };
 
 // Install the lag wrapper if any knob is set; else return the real adapter.
-static GekkoNetAdapter* make_net_adapter(uint16_t local_port) {
-    g_real_adapter = gekko_default_adapter(local_port);
+static GekkoNetAdapter* make_net_adapter() {
+    g_real_adapter = net_tunnel::adapter();
     g_net_delay  = env_int("SQUIROLL_NET_DELAY_MS", 0);
     g_net_jitter = env_int("SQUIROLL_NET_JITTER_MS", 0);
     g_net_loss   = env_int("SQUIROLL_NET_LOSS_PCT", 0);
@@ -3832,6 +3856,11 @@ static GekkoNetAdapter* make_net_adapter(uint16_t local_port) {
     if (g_net_jitter < 0) g_net_jitter = 0;
     if (g_net_loss < 0) g_net_loss = 0; if (g_net_loss > 90) g_net_loss = 90;
     g_lag_rng ^= (GetTickCount() | 1u);
+    for (auto& h : g_held) {
+        std::free(h.res->addr.data);
+        std::free(h.res->data);
+        std::free(h.res);
+    }
     g_held.clear();
     if (g_net_delay || g_net_jitter || g_net_loss) {
         log_printf("[netlag] ARTIFICIAL: delay=%dms jitter=%dms loss=%d%%\n",
@@ -3842,10 +3871,43 @@ static GekkoNetAdapter* make_net_adapter(uint16_t local_port) {
 }
 } // namespace
 
-bool init(uint16_t local_port, uint16_t remote_port,
-          uint8_t local_player_idx, const char* remote_ip)
+// The match cannot continue: the opponent dropped or never got here. Ends
+// rollback and hands over to the game's own disconnect, which fades back to the
+// network menu. Destroys the session, so never call it while walking its events.
+static void peer_lost(const char* why) {
+    log_printf("[gekko_bridge] !! match over: %s\n", why);
+    shutdown();
+
+    SQInteger top = sq_gettop(v);
+    bool ok = false;
+    sq_pushroottable(v);
+    sq_pushstring(v, _SC("network"), -1);
+    if (SQ_SUCCEEDED(sq_get(v, -2))) {
+        sq_pushstring(v, _SC("Disconnect"), -1);
+        if (SQ_SUCCEEDED(sq_get(v, -2))) {
+            sq_push(v, -2);   // this = ::network
+            ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
+        }
+    }
+    sq_settop(v, top);
+    if (!ok) {
+        // Staying would leave a frozen match on screen with no way out.
+        log_printf("[gekko_bridge] !! ::network.Disconnect failed, closing the game\n");
+        log_flush();
+        request_shutdown();
+    }
+}
+
+// Both peers leave the intro within a moment of each other, so this only runs
+// out when the opponent is gone or never switched to rollback.
+static constexpr DWORD HANDSHAKE_TIMEOUT_MS = 15000;
+static DWORD g_handshake_t0 = 0;
+
+bool init(uint8_t local_player_idx)
 {
     if (g_session) return false;
+    if (!net_tunnel::open(local_player_idx)) return false;
+    g_handshake_t0 = GetTickCount();
     register_cpp_ser();
     fake_input_init();
     install_menu_mash_hook();
@@ -3865,7 +3927,7 @@ bool init(uint16_t local_port, uint16_t remote_port,
     config.num_players = 2;
 
     gekko_start(g_session, &config);
-    gekko_net_adapter_set(g_session, make_net_adapter(local_port));
+    gekko_net_adapter_set(g_session, make_net_adapter());
     // RUNAHEAD: predicts LOCAL inputs and rolls back on every local
     // misprediction — a rollback most frames. It was the desync engine while
     // the input-decode bug lived (runahead=8 rolled back every frame and
@@ -3884,17 +3946,12 @@ bool init(uint16_t local_port, uint16_t remote_port,
                g_runahead, g_local_delay);
 
     g_local_idx = local_player_idx;
-    char remote_addr[64];
-    snprintf(remote_addr, sizeof(remote_addr), "%s:%u", remote_ip, (unsigned)remote_port);
-
     for (int i = 0; i < 2; ++i) {
         if (i == local_player_idx) {
             gekko_add_actor(g_session, GekkoLocalPlayer, nullptr);
             gekko_set_local_delay(g_session, i, (uint8_t)g_local_delay);
         } else {
-            GekkoNetAddress addr = {};
-            addr.data = remote_addr;
-            addr.size = (uint32_t)strlen(remote_addr);
+            GekkoNetAddress addr = net_tunnel::peer_address();
             gekko_add_actor(g_session, GekkoRemotePlayer, &addr);
         }
     }
@@ -4018,9 +4075,7 @@ bool init(uint16_t local_port, uint16_t remote_port,
     snapshot_ring::arm();
     apply_test_round_frames();
 
-    log_printf("gekko_bridge: session up. local=%u port=%u remote=%s (remote_addr_len=%u)\n",
-               local_player_idx, local_port, remote_addr,
-               (unsigned)strlen(remote_addr));
+    log_printf("gekko_bridge: session up. local=%u\n", local_player_idx);
     return true;
 }
 
@@ -4126,10 +4181,7 @@ static bool read_battle_state(int* out) { return read_battle_int(_SC("state"), o
 // Deferred-arm parameters. g_watch_dual selects init() vs init_solo();
 // the *_dual fields carry init()'s args captured at watch time.
 static bool     g_watch_dual        = false;
-static uint16_t g_watch_local_port  = 0;
-static uint16_t g_watch_remote_port = 0;
 static uint8_t  g_watch_local_idx   = 0;
-static char     g_watch_remote_ip[64] = {0};
 
 // TEST hook: if SQUIROLL_ROUND_FRAMES=N is set, overwrite battle.time
 // with N at session-arm — once, before the first save, so it is
@@ -4176,19 +4228,13 @@ void watch_for_fight_solo() {
     log_printf("[gekko_bridge] watching for Round_Fight to arm solo session\n");
 }
 
-void watch_for_fight_dual(uint16_t local_port, uint16_t remote_port,
-                          uint8_t local_idx, const char* remote_ip)
+void watch_for_fight_dual(uint8_t local_idx)
 {
     g_watch_for_fight   = true;
     g_watch_dual        = true;
-    g_watch_local_port  = local_port;
-    g_watch_remote_port = remote_port;
     g_watch_local_idx   = local_idx;
-    snprintf(g_watch_remote_ip, sizeof(g_watch_remote_ip), "%s",
-             remote_ip ? remote_ip : "127.0.0.1");
-    log_printf("[gekko_bridge] watching for Round_Fight to arm dual session "
-               "(local=%u remote=%u idx=%u ip=%s)\n",
-               local_port, remote_port, (unsigned)local_idx, g_watch_remote_ip);
+    log_printf("[gekko_bridge] watching for Round_Fight to arm dual session (idx=%u)\n",
+               (unsigned)local_idx);
 }
 
 // Called every vanilla-loop frame (from better_game_loop) before any
@@ -4528,7 +4574,7 @@ static const DWORD DRAIN_TIMEOUT_MS = 3000;
 static void finish_drain(const char* why) {
     g_hold_transition = false;
     if (g_session) {
-        if (!g_solo) gekko_default_adapter_destroy();
+        if (!g_solo) net_tunnel::close();
         gekko_destroy(&g_session);
         g_session = nullptr;
     }
@@ -4536,6 +4582,12 @@ static void finish_drain(const char* why) {
         log_printf("[gekko_bridge] round-end drain finished (%s) after %ums\n",
                    why, GetTickCount() - g_drain_t0);
     g_draining = false;
+    if (g_match_over) {
+        // The next match sets everything up again, on new actors.
+        const uint8_t idx = g_watch_local_idx;
+        shutdown();
+        watch_for_fight_dual(idx);
+    }
 }
 
 // VANILLA INPUT-SESSION TIMEOUT KEEPALIVE. Manbow::NetworkInputSession::SyncInput
@@ -4644,8 +4696,12 @@ void pre_arm_poll() {
         g_watch_for_fight = false;
         if (g_watch_dual) {
             log_printf("[gekko_bridge] Round_Fight reached -> arming dual session\n");
-            init(g_watch_local_port, g_watch_remote_port,
-                 g_watch_local_idx, g_watch_remote_ip);
+            // A rematch reuses the battle table, whose flag is still set from the
+            // end of the previous match.
+            set_battle_int(_SC("ending"), 0);
+            // The opponent is about to roll back, so falling through to delay
+            // netcode here would leave the two sides on different netcodes.
+            if (!init(g_watch_local_idx)) peer_lost("no connection to roll back over");
         } else {
             log_printf("[gekko_bridge] Round_Fight reached -> arming solo session\n");
             init_solo();
@@ -4663,7 +4719,7 @@ void shutdown() {
     g_hold_transition = false;
     g_rearm_wait_leave = false;
     if (g_session) {
-        if (!g_solo) gekko_default_adapter_destroy();
+        if (!g_solo) net_tunnel::close();
         gekko_destroy(&g_session);
         g_session = nullptr;
     }
@@ -4674,11 +4730,17 @@ void shutdown() {
     g_match_setup_done = false;   // full teardown — next match re-runs one-time setup
     g_disarm_count = 0;
     g_roundend_latch = -1;
+    g_matchend_latch = -1;
+    g_match_over = false;
+    g_last_round_fight_f = -1;
     // Flush any actors held by defer-release so the engine can actually
     // reclaim their slots once we're done with the session.
     live_actors::set_defer_release(false);
     live_actors::flush_deferred();
-    cpp_arena::set_armed(false);
+    // cpp_arena stays armed, as main.cpp set it at boot: the next match's battle
+    // objects are created BEFORE its session starts, and any that land on the real
+    // heap are not in the snapshot. Disarming here crashed the second match on its
+    // first rollbacks (null actor in a child list, 0xC1545).
 }
 
 bool is_active()         { return g_active; }
@@ -4745,7 +4807,8 @@ static void disarm_for_round_end() {
             g_draining    = true;
             g_hold_transition = true;
             g_drain_t0    = GetTickCount();
-            g_drain_latch = g_trace_frame;
+            // After a match nobody sends inputs past the end of the tail.
+            g_drain_latch = g_match_over ? g_matchend_latch + MATCH_END_TAIL : g_trace_frame;
             log_printf("[gekko_bridge] round-end drain started (f=%d): polling until "
                        "the remote acks our last inputs (<= %ums)\n",
                        g_trace_frame, DRAIN_TIMEOUT_MS);
@@ -4832,6 +4895,7 @@ bool tick() {
     // SessionStarted only fire here, so without this the handshake
     // would never appear to complete.
     int count = 0;
+    const char* lost = nullptr;
     GekkoSessionEvent** sevents = gekko_session_events(g_session, &count);
     for (int i = 0; i < count; ++i) {
         GekkoSessionEvent* e = sevents[i];
@@ -4854,7 +4918,7 @@ bool tick() {
                 log_printf("[gekko_bridge] !! PlayerDisconnected handle=%d — "
                            "ending session (peer dropped)\n",
                            e->data.disconnected.handle);
-                if (!g_solo) { log_flush(); request_shutdown(); }
+                if (!g_solo) lost = "the opponent disconnected";
                 break;
             case GekkoSessionStarted:
                 // Both peers start gekko frame 0 from EMPTY recorder rings: the
@@ -5032,6 +5096,13 @@ bool tick() {
                 break;
         }
     }
+    if (!g_solo && !g_session_started && !lost &&
+        GetTickCount() - g_handshake_t0 > HANDSHAKE_TIMEOUT_MS)
+        lost = "the opponent never joined the rollback session";
+    if (lost) {
+        peer_lost(lost);
+        return false;
+    }
 
     // The sync handshake (SendSyncRequest / SyncResponse) is pumped by
     // gekko_update_session, NOT gekko_network_poll alone — we must call
@@ -5088,7 +5159,10 @@ bool tick() {
         g_lockstep_drain = 0;
     }
 
-    if (g_session_started && !lockstep_draining) {
+    const int input_frame = g_trace_frame + 1 + (std::max)(g_local_delay, g_lockstep_delay);
+    const bool match_ending = !g_solo && g_matchend_latch >= 0 &&
+                              input_frame > g_matchend_latch + MATCH_END_TAIL;
+    if (g_session_started && !lockstep_draining && !match_ending) {
         if (g_fake_input) {
             // Test harness: generated inputs. Each player draws from its
             // own stream — for solo we add both; for dual each peer adds
@@ -5393,6 +5467,7 @@ bool tick() {
                 }
                 LARGE_INTEGER _ta0; QueryPerformanceCounter(&_ta0);
                 advance_one_frame();
+                free_guard::scan("advance");
                 // FINDING: the forward runs the particle draws (Ew_tEftParticle
                 // vtable[19] @0x10db30) but the headless re-sim never draws (verified:
                 // [draweff] is rb=0 only). Those draws run SQVM scripts whose
@@ -5502,6 +5577,30 @@ bool tick() {
     // round transition then runs on the vanilla/delay path (loop.nut's
     // while(SyncInput()) gate resumes); pre_arm_poll re-arms at the next
     // round's Round_Fight.
+    if (g_session_started && !g_solo && g_matchend_latch >= 0 &&
+        g_trace_frame >= g_matchend_latch + MATCH_END_TAIL) {
+        GekkoNetworkStats ns = {};
+        gekko_network_stats(g_session, (uint8_t)(1 - g_local_idx), &ns);
+        static DWORD said = 0;
+        const int last_frame = g_matchend_latch + MATCH_END_TAIL;
+        if (ns.remote_last_input_frame < last_frame && GetTickCount() - said > 1000) {
+            said = GetTickCount();
+            log_printf("[gekko_bridge] match end: at f=%d, waiting for the remote's inputs (have f=%d, sent f=%d, acked f=%d)\n",
+                       g_trace_frame, ns.remote_last_input_frame, ns.last_sent_frame, ns.last_acked_frame);
+        }
+        // The batch above already corrected every input received so far, so once
+        // the remote's inputs reach last_frame everything up to it is final. The
+        // sim may stand up to a prediction window past it, on inputs nobody will
+        // send: never wait for those. The window plus the tail stays inside the
+        // 31-frame fade, so that part is only the picture going black.
+        if (ns.remote_last_input_frame >= last_frame) {
+            log_printf("[gekko_bridge] match ended: fade began f=%d, rollback stops at f=%d\n",
+                       g_matchend_latch, g_trace_frame);
+            g_match_over = true;
+            disarm_for_round_end();
+            return advanced;
+        }
+    }
     if (g_session_started && !g_solo && !no_disarm && g_roundend_latch >= 0) {
         if (DUAL_TRANSITION_LOCKSTEP) {
             log_printf("[gekko_bridge] round-end latch f=%d reached -> LOCKSTEP transition requested "

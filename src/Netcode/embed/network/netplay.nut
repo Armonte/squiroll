@@ -68,17 +68,61 @@ function SetLobby(idx) {
     ::LOBBY.Close();
 }
 
+// Direct (by address) connections. `direct` is what we are waiting for:
+// null, "host", "join" or "watch".
+direct <- null;
+direct_error <- null;
+
 function Host() {
     ::network.use_lobby = false;
-    ::network.StartupServer(::config.network.hosting_port,1);
     ::punch.reset_ip();
+    if (!::network.StartupServer(::config.network.hosting_port,1)) {
+        ::network.Terminate();
+        return false;
+    }
+    direct = "host";
+    direct_error = null;
+    update = UpdateWaitServer;
+    return true;
 }
 
 function Connect(addr,port,mode) {
-    ::network.StartupClient(addr,port,mode);
     ::config.network.target_host = addr;
     ::config.network.target_port = port;
     ::config.Save();
+    return ::network.StartupClient(addr,port,mode);
+}
+
+function ConnectDirect(addr,port,watch) {
+    ::network.use_lobby = false;
+    if (!Connect(addr,port,watch ? 3 : 2)) {
+        ::network.Terminate();
+        return false;
+    }
+    direct = watch ? "watch" : "join";
+    direct_error = null;
+    timeout = 0;
+    update = UpdateDirectJoin;
+    return true;
+}
+
+function CancelDirect() {
+    if (!direct)return;
+    direct = null;
+    update = UpdateIdle;
+    // Once connected, tell the host instead of letting it time out.
+    if (::network.inst && !::network.ready && ::network.request)
+        try ::network.inst.SendToParent({message = "nvm"}) catch(e);
+    ::network.Terminate();
+}
+
+function FailDirect(message) {
+    CancelDirect();
+    direct_error = message;
+}
+
+function IsBusy() {
+    return update != null && update != UpdateIdle;
 }
 
 function FoundMatch() {

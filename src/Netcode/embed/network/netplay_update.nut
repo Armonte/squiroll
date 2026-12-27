@@ -82,5 +82,28 @@ function UpdateMatchFound() {
 }
 
 function UpdateWaitServer() {
-    if (::network.request)::network.AcceptMatch();
+    if (::network.request) {
+        direct = null;
+        ::network.AcceptMatch();
+        update = UpdateIdle;
+    }
+}
+
+function UpdateDirectJoin() {
+    // The match (or the stream, for a spectator) is starting.
+    if (::network.ready || (::network.is_watch && ::network.inst)) {
+        direct = null;
+        update = UpdateIdle;
+        return;
+    }
+    switch (::network.return_code) {
+        case 1: return FailDirect(::menu.common.GetMessageText("error_busy"));
+        case 2: return FailDirect(::menu.common.GetMessageText("error_version"));
+        case 3: return FailDirect(::menu.common.GetMessageText("error_watch"));
+        case 4: return FailDirect(::menu.common.GetMessageText("error_ready"));
+        case 5: return FailDirect("This player has blocked you.");
+    }
+    // 15 s without an answer, or 30 s connected without the host accepting.
+    if (timeout++ > (::network.inst ? 1800 : 900))
+        FailDirect(::network.inst ? "The host did not accept the match." : "No answer from the host.");
 }
