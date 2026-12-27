@@ -21,8 +21,11 @@ set -euo pipefail
 
 BUILD_TYPE="${BUILD_TYPE:-dev}"
 BUILD_DIR="build"
-DEPS_DIR="$BUILD_DIR/deps"
-OBJ_DIR="$BUILD_DIR/obj"
+# Objects are kept per build type: they are only compared by date, so a shared
+# folder would link dev objects into a release build.
+if [ "$BUILD_TYPE" = "dev" ]; then OBJ_ROOT="$BUILD_DIR"; else OBJ_ROOT="$BUILD_DIR/$BUILD_TYPE"; fi
+DEPS_DIR="$OBJ_ROOT/deps"
+OBJ_DIR="$OBJ_ROOT/obj"
 PCH_DIR="$BUILD_DIR/pch"
 
 if [ "${FORCE_FULL_REBUILD:-0}" = "1" ]; then
@@ -239,7 +242,11 @@ compile_batch "$OBJ_DIR" "/TP" SQ_FLAGS "${SQ_SRCS[@]}"
 # Rebuild only if src/th155r/main.cpp or the .res is newer than th155r.exe.
 TH155R_SRC=src/th155r/main.cpp
 TH155R_RES=src/th155r/th155r.res
-if [ ! -f th155r.exe ] || [ "$TH155R_SRC" -nt th155r.exe ] || [ "$TH155R_RES" -nt th155r.exe ]; then
+# The outputs are shared, so a change of build type always relinks both.
+LINKED_TYPE_FILE="$BUILD_DIR/linked_type"
+type_changed=0
+[ "$(cat "$LINKED_TYPE_FILE" 2>/dev/null || echo dev)" = "$BUILD_TYPE" ] || type_changed=1
+if [ "$type_changed" = "1" ] || [ ! -f th155r.exe ] || [ "$TH155R_SRC" -nt th155r.exe ] || [ "$TH155R_RES" -nt th155r.exe ]; then
   echo "=== Stage 3: th155r.exe ==="
   clang-cl-19 -m32 -fuse-ld=lld /EHsc $WARNINGS $DEFINES $INCLUDES $FLAGS_BASE $OPT_FLAGS /Isrc/shared "$TH155R_SRC" "$TH155R_RES" /link $LIBPATHS /OUT:th155r.exe
 fi
@@ -247,7 +254,7 @@ fi
 # --- Stage 4: link DLL ------------------------------------------------------
 # Skip link if every .obj is older than Netcode.dll AND the .def is too.
 need_link=0
-if [ ! -f Netcode.dll ]; then
+if [ "$type_changed" = "1" ] || [ ! -f Netcode.dll ]; then
   need_link=1
 elif [ src/Netcode/Netcode.def -nt Netcode.dll ]; then
   need_link=1
@@ -266,6 +273,7 @@ if [ "$need_link" = "1" ]; then
 else
   echo "=== Stage 4: link skipped (up to date) ==="
 fi
+echo "$BUILD_TYPE" > "$LINKED_TYPE_FILE"
 
 # --- Deploy (skip cp when target is already current) ------------------------
 # BOTH harness directories. th155_alt/ is where the rig runners live
