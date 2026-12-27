@@ -15,6 +15,7 @@
 #include "cpp_arena.h"
 #include "render_arena.h"
 #include "hidden_run.h"
+#include "fast_inflate.h"
 
 // Superluminal markers for debugging frametime spikes
 #define PROFILING 0
@@ -320,12 +321,14 @@ void stdcall better_game_loop() {
         // Where a late frame spent its time: everything before the draw, the
         // draw (with present), the log and the wait for the next frame.
         const gekko_bridge::FrameWork fw = gekko_bridge::take_frame_work();
+        const fast_inflate::Work iw = fast_inflate::take_work();
         if (now - qpc_start > frame_period + qpc_frame_frequency / 4) {
             const auto us = [](uint64_t t) { return (unsigned)(t * 1000000 / qpc_second_frequency); };
             log_printf("[slow] frame=%u late=%u us  update=%u (load %ux %u, save %ux %u, advance %ux %u) draw=%u log=%u wait=%u\n",
                        (unsigned)g_real_frame, us(now - qpc_start - frame_period), us(qpc_render - qpc_start),
                        fw.loads, us(fw.load), fw.saves, us(fw.save), fw.advances, us(fw.advance),
                        us(qpc_log - qpc_render), us(qpc_work_end - qpc_log), us(now - qpc_work_end));
+            if (iw.calls) log_printf("[slow] unpacked %u files, %u KB, in %u us\n", iw.calls, iw.bytes >> 10, us(iw.ticks));
         }
 
         if (expect_chance(now >= qpc_next_fps_update, true, FRAC_SECONDS_PER_FRAME)) {

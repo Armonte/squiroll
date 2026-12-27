@@ -20,6 +20,7 @@
 #include "lobby.h"
 #include "better_game_loop.h"
 #include "hidden_run.h"
+#include "fast_inflate.h"
 #include "net_optrace.h"
 #include "free_guard.h"
 #include "discord.h"
@@ -493,6 +494,7 @@ bool common_init(
 
     init_better_game_loop();
     hidden_run::install();
+    fast_inflate::install();
     net_optrace::install();
     unload_module_detour = safetyhook::create_inline((void*)(0x127C40_R), (void*)unload_module_hook);
     hotpatch_call(0x2E1B26_R, main_exit_hook);

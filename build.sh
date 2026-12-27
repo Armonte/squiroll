@@ -153,6 +153,8 @@ SQ_INCLUDES="/Isrc/shared /Isrc/Netcode/include"
 # input otherwise.
 DEP_C_FLAGS=($WARNINGS $DEFINES $SH_DEFINES $GK_DEFINES $INCLUDES $SH_INCLUDES $GK_INCLUDES $GK_FORCE_INCLUDE $FLAGS_BASE $OPT_FLAGS)
 DEP_CPP_FLAGS=("${DEP_C_FLAGS[@]}" /std:c++latest)
+# libdeflate uses SSE/AVX: it needs the normal stack rules, not the ones above.
+LD_FLAGS=($INCLUDES -DWIN32 -DNDEBUG -msse2 -O2 -w)
 SQ_FLAGS=($WARNINGS $DEFINES $SH_DEFINES $GK_DEFINES $INCLUDES $SH_INCLUDES $GK_INCLUDES $GK_FORCE_INCLUDE $FLAGS_BASE $OPT_FLAGS $SQ_INCLUDES /std:c++latest /Z7)
 
 # --- Helpers ----------------------------------------------------------------
@@ -222,8 +224,9 @@ compile_batch() {
 echo "=== Stage 1: deps ==="
 DEP_C_SRCS=(deps/zydis/src/*.c deps/zydis/dependencies/zycore/src/*.c)
 DEP_CPP_SRCS=(deps/safetyhook/amalgamated-dist/safetyhook.cpp deps/GekkoNet/GekkoLib/src/*.cpp)
+LD_SRCS=(deps/libdeflate/lib/*.c deps/libdeflate/lib/x86/*.c)
 DEP_OBJS=()
-for src in "${DEP_C_SRCS[@]}" "${DEP_CPP_SRCS[@]}"; do
+for src in "${DEP_C_SRCS[@]}" "${DEP_CPP_SRCS[@]}" "${LD_SRCS[@]}"; do
   DEP_OBJS+=("$(obj_path "$src" "$DEPS_DIR")")
 done
 # These are only compared with their own .cpp, so a changed GekkoNet header would
@@ -235,6 +238,7 @@ for src in deps/GekkoNet/GekkoLib/src/*.cpp; do
 done
 compile_batch "$DEPS_DIR" "/TC" DEP_C_FLAGS "${DEP_C_SRCS[@]}"
 compile_batch "$DEPS_DIR" "/TP" DEP_CPP_FLAGS "${DEP_CPP_SRCS[@]}"
+compile_batch "$DEPS_DIR" "/TC" LD_FLAGS "${LD_SRCS[@]}"
 
 # --- Stage 2: squiroll TUs (incremental) -----------------------------------
 echo "=== Stage 2: squiroll ==="
