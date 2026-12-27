@@ -203,6 +203,7 @@ static void** g_pgbuf = nullptr;   // GetWriteWatch address scratch
 
 struct Slot {
     int32_t   frame;             // frame held, -1 = empty
+    int64_t   prev;              // frame the deltas lead back to
     uint32_t  dn[NARENA];        // dirty-page count per arena
     uint8_t*  delta[NARENA];     // dn[a] x REC — PRE-images (frame-1 values)
     uint32_t  sblob_len;
@@ -242,6 +243,7 @@ static bool    g_armed = false;
 // are UNAFFECTED — desync is still detected and the abort still dumps.
 // SQUIROLL_DIAG=1 re-enables the heavy tracing for a hunt.
 static bool    g_diag = false;
+static bool    g_failed = false;   // see failed()
 static int64_t g_cur   = -1;       // frame the live arenas currently hold
 
 // 64-bit FNV-1a over one page, 8 bytes/step with two independent accumulators
@@ -457,6 +459,7 @@ static void baseline_begin() {
         for (int a = 0; a < NARENA; ++a) S.dn[a] = 0;
     }
     g_cur = -1;
+    g_failed = false;
     for (uint32_t i = 0; i < g_pool_pages; ++i) g_pool_free[i] = g_pool_pages - 1 - i;
     g_pool_nfree = g_pool_pages;
     for (Arena& A : g_ar) {
@@ -1032,6 +1035,28 @@ struct RollbackGuard {
 
 void set_want_raw_checksum(bool on) { g_want_raw_cs = on; }
 
+// Gives a slot's pre-image pages back to the pool. Records the reverse-apply
+// already adopted are stamped NOPAGE and skipped.
+static void release_slot(Slot& S) {
+    for (int a = 0; a < NARENA; ++a) {
+        const uint8_t* rp = S.delta[a];
+        for (uint32_t i = 0; i < S.dn[a]; ++i, rp += REC)
+            pool_give(*(const uint32_t*)(rp + 4));
+        S.dn[a] = 0;
+    }
+}
+
+bool failed() { return g_failed; }
+void set_failed() { g_failed = true; }
+
+void skip(uint32_t frame) {
+    if (!g_armed) return;
+    Slot& S = g_ring[frame % RING];
+    release_slot(S);
+    S.frame = -1;
+    S.sblob_len = 0;
+}
+
 uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint32_t nocsum_tail) {
     if (!g_armed) return 0;
     // NB: capture does NOT hold g_rollback_cs (unlike restore). Capture only
@@ -1048,15 +1073,9 @@ uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint3
     // below — this is how the per-frame phash-snap diagnostic distinguishes
     // a re-sim re-capture from a fresh forward save of frame N.
     const bool re_capture_diag = (S.frame == (int32_t)frame);
-    // This slot is about to be rewritten, so give its pre-image pages back.
-    // Records the reverse-apply already adopted are stamped NOPAGE and skipped.
-    for (int a = 0; a < NARENA; ++a) {
-        const uint8_t* rp = S.delta[a];
-        for (uint32_t i = 0; i < S.dn[a]; ++i, rp += REC)
-            pool_give(*(const uint32_t*)(rp + 4));
-        S.dn[a] = 0;
-    }
+    release_slot(S);   // about to be rewritten
     S.frame = (int32_t)frame;
+    S.prev  = g_cur;
     // NB: the game-loop graph snapshot is NOT taken here (capture() can fire mid-RunOneFrame,
     // an unbalanced lock state). It's taken at the stable RunOneFrame end via gl_capture().
     if (!re_capture_diag && g_gl_pin_on) gl_bfs_measure();
@@ -1129,6 +1148,7 @@ uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint3
                 log_printf("[snapshot_ring] !! delta overflow arena=%d f=%u "
                            "(%u pages) — raise DELTA_MAXREC\n", a, frame,
                            (uint32_t)count);
+                g_failed = true;
                 break;
             }
             if (g_hist[a] && !re_capture_diag)             // T0b: forward saves only
@@ -1142,6 +1162,7 @@ uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint3
                 log_printf("[snapshot_ring] !! mirror pool exhausted arena=%d f=%u "
                            "(%u pages this frame) — raise POOL_SPARE_PER_SLOT\n",
                            a, frame, (uint32_t)count);
+                g_failed = true;
                 break;
             }
             *(uint32_t*)dp       = off;                    // page offset
@@ -1748,14 +1769,22 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
         return nullptr;
     }
 
-    // The whole reverse chain ring[target+1 .. g_cur] must be present.
-    for (int64_t f = g_cur; f > target; --f) {
-        Slot& S = g_ring[(uint32_t)(f % RING)];
-        if (S.frame != (int32_t)f) {
-            log_printf("[snapshot_ring] !! restore gap: want f=%d got slot "
-                       "frame=%d\n", (int)f, S.frame);
-            return nullptr;
-        }
+    // Every save from g_cur back to the target must be present, each leading to
+    // the one before it (a deep rollback leaves frames out, see skip()).
+    Slot* chain[RING];
+    int   nchain = 0;
+    int64_t at = g_cur;
+    while (at > target && nchain < (int)RING) {
+        Slot& S = g_ring[(uint32_t)(at % RING)];
+        if (S.frame != (int32_t)at) break;
+        chain[nchain++] = &S;
+        at = S.prev;
+    }
+    if (at != target || g_ring[frame % RING].frame != (int32_t)frame) {
+        log_printf("[snapshot_ring] !! restore gap: want f=%u, chain from f=%d stops at f=%d\n",
+                   frame, (int)g_cur, (int)at);
+        g_failed = true;
+        return nullptr;
     }
 
     // NB: capture-before-restore here was WORSE (4/8 vs 2/8) — the graph snapshot isn't the
@@ -1847,9 +1876,11 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
         for (int u = 0; u < nur; ++u) {
             ULONG_PTR c = A.npages - count;
             if (c == 0) break;
-            UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, ur[u].base, ur[u].size,
+            // No reset here: the one at the end covers these ranges.
+            UINT rc = GetWriteWatch(0, ur[u].base, ur[u].size,
                                     g_pgbuf + count, &c, &gran);
             if (rc != 0) {
+                g_failed = true;
                 log_printf("[snapshot_ring] !! restore GetWriteWatch failed arena=%d range=%d\n", a, u);
                 c = 0;
             }
@@ -1880,8 +1911,8 @@ const uint8_t* restore(uint32_t frame, uint32_t* sblob_len) {
     LARGE_INTEGER rv0; QueryPerformanceCounter(&rv0);
     static uint8_t seen[NARENA][(MAX_ARENA_BYTES / PAGE) / 8];
     memset(seen, 0, sizeof(seen));
-    for (int64_t f = target + 1; f <= g_cur; ++f) {
-        Slot& S = g_ring[(uint32_t)(f % RING)];
+    while (nchain > 0) {   // oldest first
+        Slot& S = *chain[--nchain];
         for (int a = 0; a < NARENA; ++a) {
             Arena&         A  = g_ar[a];
             const uint8_t* dp = S.delta[a];

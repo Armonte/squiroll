@@ -107,7 +107,7 @@ extern bool     forced_inputs_active;
 // via GekkoConfig::state_size at init. `frame` is the Gekko frame number
 // — stored in the header and used to key __gekko_state._keep.
 uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
-                           uint32_t frame);
+                           uint32_t frame, bool skip);
 void     load_state_from_buf(const void* buf, uint32_t len);
 
 // Solo fast-forward multiplier: number of tick()s better_game_loop should

@@ -12,11 +12,15 @@ namespace Gekko {
 		std::unique_ptr<u8[]> state;
 		u32 state_len = 0;
 		u32 checksum = 0;
+		bool skipped = false; // simulated but not saved: cannot be loaded
 	};
 
 	class StateStorage {
 	public:
 		StateStorage();
+
+		// How far a sparse rollback may have to start before its target.
+		static constexpr Frame SPARSE_STEP = 3;
 
 		void Init(u32 num_states, u32 state_size, bool limited);
 

@@ -376,7 +376,22 @@ LRESULT stdcall WndProc_custom(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam
     return WndProc_orig(hWnd, Msg, wParam, lParam);
 }
 
+// Windows 11 runs a process whose window is covered or minimized at a low CPU
+// clock and with coarse timers. The other player waits for this one, so ask for
+// full speed. Older versions do not know the call or the flags: nothing to do then.
+static void keep_full_speed() {
+    struct State { ULONG version, control, state; };   // PROCESS_POWER_THROTTLING_STATE
+    using set_info_t = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    const auto set_info = (set_info_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation");
+    if (!set_info) return;
+    const int ProcessPowerThrottling_ = 4;
+    State speed = {1, 0x1, 0}, timer = {1, 0x1 | 0x4, 0};   // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION
+    if (!set_info(GetCurrentProcess(), ProcessPowerThrottling_, &timer, sizeof timer))
+        set_info(GetCurrentProcess(), ProcessPowerThrottling_, &speed, sizeof speed);
+}
+
 void init_better_game_loop() {
+    keep_full_speed();
     // After a Present that reports the window hidden, the game sleeps 16 ms on
     // top of the loop's own wait, which slows the opponent too. Skip the sleep.
     if (*(const uint8_t*)0xE529_R == 0x74 && *(const uint8_t*)0xE52A_R == 0x08)

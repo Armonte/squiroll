@@ -71,6 +71,9 @@ typedef struct GekkoConfig {
     bool limited_saving;
     bool desync_detection;
     unsigned int check_distance;
+    // Rollbacks that simulate at least this many frames again save only some of
+    // them (see GekkoSave::skip). 0 = save every frame.
+    unsigned char sparse_saving_depth;
 } GekkoConfig;
 
 typedef enum GekkoPlayerType {
@@ -125,6 +128,9 @@ typedef struct GekkoGameEvent {
             unsigned int* checksum;
             unsigned int* state_len;
             unsigned char* state;
+            // This state will not be loaded: set the checksum, the save itself
+            // can be left out.
+            bool skip;
         } save;
         struct GekkoLoad {
             int frame;

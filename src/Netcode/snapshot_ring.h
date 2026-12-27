@@ -52,6 +52,15 @@ void set_want_raw_checksum(bool on);
 // Builds the next session's baseline a little per intro frame, so arm() is short.
 void intro_sync();
 
+// Frame `frame` was simulated but is not kept: its slot must not hold the same
+// frame from the timeline that was just rolled back. The next capture() then
+// covers every frame since the last one.
+void skip(uint32_t frame);
+// A save lost pages or a restore could not run: the state is no longer right and
+// the match has to end.
+bool failed();
+void set_failed();
+
 uint32_t capture(uint32_t frame, const uint8_t* sblob, uint32_t sblob_len, uint32_t nocsum_tail = 0);
 
 // Roll the arenas back to `frame` and return that frame's sblob blob (its

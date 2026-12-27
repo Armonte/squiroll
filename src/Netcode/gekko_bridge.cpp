@@ -1594,8 +1594,11 @@ static void bp_stash_dump(uint32_t frame) {
     }
 }
 
+// skip: this frame will not be loaded. Everything that is part of the simulation
+// still runs (the pool save puts the free lists in order, the checksum walk runs
+// script code); only the copies are left out.
 uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
-                           uint32_t frame) {
+                           uint32_t frame, bool skip) {
     if (cap < sizeof(SaveHeader)) return 0;
 
     // DIAGNOSTIC: the alloc-sequence trace is now reset/checked INSIDE
@@ -1638,7 +1641,10 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         uint8_t* sp = smb;
         bool ok = smb != nullptr;
+        bool ps_done = false;   // battle_pools::save, always the first section, has run
         auto sect = [&](auto save_fn) {
+            if (skip && ps_done) return;
+            ps_done = true;
             if (!ok || sp + 4 > smb + SMB_CAP) { ok = false; return; }
             uint32_t* lf = (uint32_t*)sp;
             sp += 4;
@@ -1734,7 +1740,9 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
         // structural one below, because a raw page/blob hash is pointer-
         // contaminated between two processes. Solo still uses it.
         snapshot_ring::set_want_raw_checksum(g_solo || snapshot_ring::diag_on());
-        uint32_t cs = snapshot_ring::capture(frame, smb,
+        uint32_t cs = 0;
+        if (skip) snapshot_ring::skip(frame);
+        else cs = snapshot_ring::capture(frame, smb,
                                              (uint32_t)(sp - smb), rng_tail);
         SECBR("post-cap ");
         // CROSS-PEER sblob dump (frames 0-2, first save each): the WHOLE
@@ -3942,6 +3950,12 @@ bool init(uint8_t local_player_idx)
     config.state_size = gekko_state_size();
     config.max_spectators = 0;
     config.input_prediction_window = PREDICTION_WINDOW;
+    {
+        // SQUIROLL_SPARSE=n: from how many frames on; 1 = every rollback, 0 = off.
+        char b[8] = {0};
+        config.sparse_saving_depth = GetEnvironmentVariableA("SQUIROLL_SPARSE", b, sizeof b) > 0
+                                         ? (unsigned char)atoi(b) : 2;
+    }
     config.num_players = 2;
 
     gekko_start(g_session, &config);
@@ -4966,7 +4980,7 @@ bool tick(bool extra) {
     // SessionStarted only fire here, so without this the handshake
     // would never appear to complete.
     int count = 0;
-    const char* lost = nullptr;
+    const char* lost = snapshot_ring::failed() ? "the match state could not be saved" : nullptr;
     GekkoSessionEvent** sevents = gekko_session_events(g_session, &count);
     for (int i = 0; i < count; ++i) {
         GekkoSessionEvent* e = sevents[i];
@@ -5357,12 +5371,13 @@ bool tick(bool extra) {
                     e->data.save.state,
                     /*cap=*/ gekko_state_size(),   // must match GekkoConfig::state_size
                     &cs,
-                    (uint32_t)e->data.save.frame
+                    (uint32_t)e->data.save.frame,
+                    e->data.save.skip && !g_solo && !selftest_on() && !snapshot_ring::diag_on()
                 );
                 LARGE_INTEGER _ts1; QueryPerformanceCounter(&_ts1);
                 g_perf_save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
                 g_frame_work.save += (uint64_t)(_ts1.QuadPart - _ts0.QuadPart);
-                ++g_frame_work.saves;
+                if (!e->data.save.skip) ++g_frame_work.saves;
                 ++g_perf_nsave;
                 *e->data.save.state_len = n;
                 *e->data.save.checksum = cs;
@@ -5493,6 +5508,12 @@ bool tick(bool extra) {
                 g_last_load_frame = (int)e->data.load.frame;  // rollback target
                 {
                     LARGE_INTEGER _tl0; QueryPerformanceCounter(&_tl0);
+                    if (e->data.load.state_len >= sizeof(SaveHeader) &&
+                        ((const SaveHeader*)e->data.load.state)->frame != (uint32_t)e->data.load.frame) {
+                        log_printf("[gekko_bridge] !! load of f=%d got the save of f=%u\n",
+                                   e->data.load.frame, ((const SaveHeader*)e->data.load.state)->frame);
+                        snapshot_ring::set_failed();
+                    }
                     load_state_from_buf(e->data.load.state,
                                         e->data.load.state_len);
                     LARGE_INTEGER _tl1; QueryPerformanceCounter(&_tl1);

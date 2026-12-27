@@ -226,6 +226,13 @@ DEP_OBJS=()
 for src in "${DEP_C_SRCS[@]}" "${DEP_CPP_SRCS[@]}"; do
   DEP_OBJS+=("$(obj_path "$src" "$DEPS_DIR")")
 done
+# These are only compared with their own .cpp, so a changed GekkoNet header would
+# link objects built with different struct layouts: rebuild all of GekkoNet.
+for src in deps/GekkoNet/GekkoLib/src/*.cpp; do
+  obj="$(obj_path "$src" "$DEPS_DIR")"
+  [ -f "$obj" ] || continue
+  if [ -n "$(find deps/GekkoNet/GekkoLib/include -name '*.h' -newer "$obj" -print -quit)" ]; then rm -f "$obj"; fi
+done
 compile_batch "$DEPS_DIR" "/TC" DEP_C_FLAGS "${DEP_C_SRCS[@]}"
 compile_batch "$DEPS_DIR" "/TP" DEP_CPP_FLAGS "${DEP_CPP_SRCS[@]}"
 

@@ -195,12 +195,13 @@ bool Gekko::GameEventSystem::AddAdvanceEvent(SyncSystem& sync, bool rolling_back
     return true;
 }
 
-void Gekko::GameEventSystem::AddSaveEvent(SyncSystem& sync, StateStorage& storage, Frame* last_saved_frame)
+void Gekko::GameEventSystem::AddSaveEvent(SyncSystem& sync, StateStorage& storage, Frame* last_saved_frame, bool skip)
 {
     const Frame frame_to_save = sync.GetCurrentFrame();
 
     auto state = storage.GetState(frame_to_save);
     state->frame = frame_to_save;
+    state->skipped = skip;
 
     _current_events.push_back(_event_buffer.GetEvent(false));
 
@@ -211,6 +212,7 @@ void Gekko::GameEventSystem::AddSaveEvent(SyncSystem& sync, StateStorage& storag
     event->data.save.state = state->state.get();
     event->data.save.checksum = &state->checksum;
     event->data.save.state_len = &state->state_len;
+    event->data.save.skip = skip;
 
     if (last_saved_frame) {
         *last_saved_frame = frame_to_save;
@@ -245,6 +247,7 @@ void Gekko::GameEventSystem::AddRunaheadSaveEvent(SyncSystem& sync, StateStorage
     auto event = _current_events.back();
     event->type = GekkoSaveEvent;
 
+    event->data.save.skip = false;
     event->data.save.frame = frame_to_save;
     event->data.save.state = state->state.get();
     event->data.save.checksum = &state->checksum;

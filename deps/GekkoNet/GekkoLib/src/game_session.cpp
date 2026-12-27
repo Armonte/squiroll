@@ -386,8 +386,21 @@ void Gekko::GameSession::HandleRollback()
         return;
     }
 
-	const Frame sync_frame = _config.limited_saving ? _last_saved_frame : min - 1;
+	constexpr Frame SPARSE_STEP = StateStorage::SPARSE_STEP;
+	Frame sync_frame = _config.limited_saving ? _last_saved_frame : min - 1;
+	// A deep rollback left some frames unsaved: start from the save before them.
+	for (i32 i = 0; i < SPARSE_STEP && _storage.GetState(sync_frame)->skipped; i++) {
+		sync_frame--;
+	}
 	const Frame frame_to_save = std::min(current - 1, min);
+
+	// In a deep rollback saving costs about as much as simulating, and most of
+	// those saves are replaced by the next rollback before anything loads them.
+	// Nothing older than the newest frame with every input received is loaded
+	// again, and that one is the likeliest target: keep it, and every third after.
+	const bool sparse = !_config.limited_saving && _config.sparse_saving_depth > 0 &&
+		current - 1 - sync_frame >= (Frame)_config.sparse_saving_depth;
+	const Frame confirmed = _sync.GetMinReceivedFrame();
 
 	// load the sync frame
  	_sync.SetCurrentFrame(sync_frame);
@@ -397,7 +410,8 @@ void Gekko::GameSession::HandleRollback()
 	for (Frame frame = sync_frame + 1; frame < current; frame++) {
         _game_events.AddAdvanceEvent(_sync, true);
 		if (!_config.limited_saving || frame == frame_to_save) {
-            _game_events.AddSaveEvent(_sync, _storage, &_last_saved_frame);
+            const bool skip = sparse && (frame < confirmed || (frame - confirmed) % SPARSE_STEP != 0);
+            _game_events.AddSaveEvent(_sync, _storage, &_last_saved_frame, skip);
 		}
 		_sync.IncrementFrame();
 	}
