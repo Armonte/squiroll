@@ -1,3 +1,4 @@
+this.replay_pending <- false;
 local network_task = {};
 
 network_task.Update <- function (){
@@ -17,14 +18,25 @@ function Pause()
 
 function BeginResult()
 {
-	if (::config.replay.save_mode_online == 0)
+	// Under rollback this frame can run several times: the bridge calls
+	// SaveReplay once the match is final.
+	this.replay_pending = true;
+
+	if (!::setting.network.gekko_is_active())
+	{
+		this.SaveReplay();
+	}
+
+	this.End();
+}
+
+function SaveReplay()
+{
+	if (this.replay_pending && ::config.replay.save_mode_online == 0)
 	{
 		::replay.Save();
 	}
-	//else
-	//{
-	//}
 
-	this.End();
+	this.replay_pending = false;
 }
 

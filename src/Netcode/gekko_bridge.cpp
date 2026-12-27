@@ -165,6 +165,8 @@ static volatile int      g_wd_last_adv_frame = -1;   // last AdvanceEvent frame
 static volatile int      g_wd_last_adv_rb    = 0;    // was it a rollback re-sim?
 static volatile uint32_t g_wd_adv_fwd_n = 0;         // forward advances (total)
 static volatile uint32_t g_wd_adv_rb_n  = 0;         // rollback advances (total)
+static int g_cs_every = 30;             // frames between cross-peer checksums
+static int g_ds_run = 0, g_ds_last = -1;  // consecutive checksum mismatches this match
 static volatile uint32_t g_desync_total = 0;         // confirmed desyncs (HUD)
 static int               g_local_delay  = 2;         // gekko local input delay (HUD)
 static int               g_runahead     = 0;         // gekko runahead (HUD)
@@ -1739,7 +1741,7 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
                 sdump[frame] = 1;
                 char pth[128];
                 snprintf(pth, sizeof(pth),
-                         "C:\\dev\\aocf\\th155\\smb_p%u_f%u.bin",
+                         "smb_p%u_f%u.bin",
                          (unsigned)g_local_idx, frame);
                 FILE* sf = fopen(pth, "wb");
                 if (sf) { fwrite(smb, 1, (size_t)(sp - smb), sf); fclose(sf); }
@@ -1783,6 +1785,7 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
             // read once. Soaks set 1.
             cs_every = (n_ > 0) ? atoi(b) : 30;
             if (cs_every < 0) cs_every = 0;
+            if (cs_every > 0) g_cs_every = cs_every;
             log_printf("[gekko_bridge] structural cross-peer checksum: %s\n",
                        cs_every == 0 ? "OFF"
                                      : (cs_every == 1 ? "every frame"
@@ -1886,11 +1889,11 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
                 DWORD n_ = GetEnvironmentVariableA("SQUIROLL_DESYNC_INJECT", b, sizeof b);
                 inject_f = (n_ > 0) ? atoi(b) : -1;
                 if (inject_f >= 0)
-                    log_printf("[desync-test] will corrupt the checksum at frame %d\n", inject_f);
+                    log_printf("[desync-test] will corrupt every checksum from frame %d\n", inject_f);
             }
-            if (inject_f >= 0 && (int)frame == inject_f &&
+            if (inject_f >= 0 && (int)frame >= inject_f &&
                 final_cs != GEKKO_CHECKSUM_UNAVAILABLE) {
-                final_cs ^= 0xA5A5A5A5u;
+                final_cs ^= 0xA5A5A5A5u + g_local_idx;   // differs per peer: safe to set on both
                 log_printf("[desync-test] frame %u checksum CORRUPTED on purpose "
                            "(cs now 0x%08x) — detection should fire\n", frame, final_cs);
             }
@@ -3626,6 +3629,9 @@ void advance_one_frame() {
                         }
                         crash_handler::dump_all_thread_stacks("hang watchdog");
                         log_flush();
+                        // A test run must end; a player keeps the game (it may
+                        // only be a dragged window or a sleeping PC).
+                        if (!g_fake_input) return 0;
                         Sleep(600);
                         ExitProcess(3);
                     }
@@ -3871,6 +3877,23 @@ static GekkoNetAdapter* make_net_adapter() {
 }
 } // namespace
 
+// ::table.fn() with this = ::table. False when it is missing or threw.
+static bool call_script(const char* table, const char* fn) {
+    SQInteger top = sq_gettop(v);
+    bool ok = false;
+    sq_pushroottable(v);
+    sq_pushstring(v, table, -1);
+    if (SQ_SUCCEEDED(sq_get(v, -2))) {
+        sq_pushstring(v, fn, -1);
+        if (SQ_SUCCEEDED(sq_get(v, -2))) {
+            sq_push(v, -2);
+            ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
+        }
+    }
+    sq_settop(v, top);
+    return ok;
+}
+
 // The match cannot continue: the opponent dropped or never got here. Ends
 // rollback and hands over to the game's own disconnect, which fades back to the
 // network menu. Destroys the session, so never call it while walking its events.
@@ -3878,19 +3901,7 @@ static void peer_lost(const char* why) {
     log_printf("[gekko_bridge] !! match over: %s\n", why);
     shutdown();
 
-    SQInteger top = sq_gettop(v);
-    bool ok = false;
-    sq_pushroottable(v);
-    sq_pushstring(v, _SC("network"), -1);
-    if (SQ_SUCCEEDED(sq_get(v, -2))) {
-        sq_pushstring(v, _SC("Disconnect"), -1);
-        if (SQ_SUCCEEDED(sq_get(v, -2))) {
-            sq_push(v, -2);   // this = ::network
-            ok = SQ_SUCCEEDED(sq_call(v, 1, SQFalse, SQTrue));
-        }
-    }
-    sq_settop(v, top);
-    if (!ok) {
+    if (!call_script("network", "Disconnect")) {
         // Staying would leave a frozen match on screen with no way out.
         log_printf("[gekko_bridge] !! ::network.Disconnect failed, closing the game\n");
         log_flush();
@@ -4732,6 +4743,9 @@ void shutdown() {
     g_roundend_latch = -1;
     g_matchend_latch = -1;
     g_match_over = false;
+    g_ds_run = 0;
+    g_ds_last = -1;
+    g_desync_total = 0;
     g_last_round_fight_f = -1;
     // Flush any actors held by defer-release so the engine can actually
     // reclaim their slots once we're done with the session.
@@ -4937,8 +4951,8 @@ bool tick() {
                 // DESYNC is loud — Gekko fires it for every frame the
                 // checksums disagree. Throttle to one line per 300 to
                 // keep the log readable while still showing the issue.
-                static uint32_t desync_counter = 0;
-                g_desync_total = desync_counter + 1;   // HUD mirror
+                const uint32_t desync_counter = g_desync_total;   // this match so far
+                g_desync_total = desync_counter + 1;
                 bool first = (desync_counter == 0);
                 if (first || (desync_counter % 300) == 0) {
                     log_printf("[gekko_bridge] !! DESYNC frame=%d local=0x%08x remote=0x%08x peer_handle=%d (desyncs_so_far=%u)\n",
@@ -4948,7 +4962,6 @@ bool tick() {
                                e->data.desynced.remote_handle,
                                desync_counter + 1);
                 }
-                ++desync_counter;
                 // DUAL: dump the structural TEXT of the diverging frame (and
                 // two neighbors) — diffing the two peers' files names the
                 // exact gameplay field that split. Then FATAL (standing rule:
@@ -4962,21 +4975,22 @@ bool tick() {
                 // post-correction one → an ISOLATED false desync that self-
                 // heals next frame. A REAL divergence is deterministic and
                 // persists on every subsequent frame. Policy: dump evidence
-                // on the first report, FATAL only when >=3 CONSECUTIVE
-                // frames disagree (a real desync always trips this).
-                static int  ds_run   = 0;
-                static int  ds_last  = -999;
+                // on the first report, end the match only when 3
+                // CONSECUTIVE CHECKSUMS disagree (a real desync always trips
+                // this). They are g_cs_every frames apart, not one.
                 {
                     int df0 = e->data.desynced.frame;
-                    ds_run  = (df0 == ds_last + 1) ? ds_run + 1 : 1;
-                    ds_last = df0;
+                    const bool next = g_ds_run && df0 > g_ds_last && df0 - g_ds_last <= g_cs_every;
+                    g_ds_run  = next ? g_ds_run + 1 : 1;
+                    g_ds_last = df0;
                 }
-                bool sustained = (!g_solo && ds_run >= 3);
+                const bool sustained = (!g_solo && g_ds_run == 3);
                 if (sustained) {
                     log_printf("[gekko_bridge] DESYNC SUSTAINED (%d consecutive"
-                               " frames, last=%d) — real divergence\n",
-                               ds_run, ds_last);
-                    // fall through into the dump block below, then exit.
+                               " checksums, last=%d) — real divergence\n",
+                               g_ds_run, g_ds_last);
+                    lost = "the two games no longer match (desync)";
+                    // fall through into the dump block below first.
                 }
                 // Dump on the FIRST report (transient evidence) AND on the
                 // SUSTAINED verdict (the dump that actually matters: first-
@@ -4992,7 +5006,7 @@ bool tick() {
                             continue;
                         char pth[128];
                         snprintf(pth, sizeof(pth),
-                                 "C:\\dev\\aocf\\th155\\sqtext_p%u_f%d.txt",
+                                 "sqtext_p%u_f%d.txt",
                                  (unsigned)g_local_idx, fr);
                         FILE* tf = fopen(pth, "wb");
                         if (tf) {
@@ -5008,7 +5022,7 @@ bool tick() {
                     {
                         char pth[128];
                         snprintf(pth, sizeof(pth),
-                                 "C:\\dev\\aocf\\th155\\sqring_p%u.csv",
+                                 "sqring_p%u.csv",
                                  (unsigned)g_local_idx);
                         FILE* cf = fopen(pth, "wb");
                         if (cf) {
@@ -5031,7 +5045,7 @@ bool tick() {
                     {
                         char pth[128];
                         snprintf(pth, sizeof(pth),
-                                 "C:\\dev\\aocf\\th155\\icring_p%u.csv",
+                                 "icring_p%u.csv",
                                  (unsigned)g_local_idx);
                         FILE* cf = fopen(pth, "wb");
                         if (cf) {
@@ -5058,7 +5072,6 @@ bool tick() {
                                df, e->data.desynced.local_checksum,
                                e->data.desynced.remote_checksum);
                     log_flush();
-                    if (sustained) { Sleep(300); ExitProcess(5); }
                 }
                 // SQUIROLL_DESYNC_ABORT=1 -> stop dead on the FIRST desync, so a
                 // long run's log ends exactly at the diverging frame. Lets us push
@@ -5346,7 +5359,7 @@ bool tick() {
                         if (*dc < 10) {
                             char path[128];
                             snprintf(path, sizeof(path),
-                                     "C:\\dev\\aocf\\th155\\sq_blob_p%u_f%d_s%d.bin",
+                                     "sq_blob_p%u_f%d_s%d.bin",
                                      (unsigned)g_local_idx, fr, *dc);
                             FILE* f = fopen(path, "wb");
                             if (f) {
@@ -5597,6 +5610,10 @@ bool tick() {
             log_printf("[gekko_bridge] match ended: fade began f=%d, rollback stops at f=%d\n",
                        g_matchend_latch, g_trace_frame);
             g_match_over = true;
+            // Everything up to here is final now, so this runs exactly once.
+            // From inside the match it ran again on every re-simulation.
+            if (!call_script("battle", "SaveReplay"))
+                log_printf("[gekko_bridge] !! ::battle.SaveReplay failed\n");
             disarm_for_round_end();
             return advanced;
         }
