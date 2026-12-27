@@ -55,7 +55,13 @@ class Server extends ::manbow.NetworkServer {
             return req.success;
         }.bindenv(this);
         DisconnectChild = function(id) {
-            if(id==0)::network.Disconnect(); 
+            if (id != 0)return;
+            // Gone before the match was accepted: keep hosting.
+            if (::netplay.phase == "prompt")::network.request = null;
+            else {
+                ::network.return_code = 0;   // the menu says so
+                ::network.Disconnect();
+            }
         }.bindenv(this);
         ReceiveFromChild = function(id,table) {
             try {
@@ -65,13 +71,10 @@ class Server extends ::manbow.NetworkServer {
                         ::network.icon[1] += table.icon_chunk;
                         break;
                     case "nvm":
-                        ::network.Terminate();
-                        ::netplay.MatchCancelled();
+                        ::network.request = null;   // UpdatePrompt goes back to waiting
                         break;
                     case "afk":
-                        ::network.Terminate();
-                        ::netplay.update = ::netplay.UpdateIdle;
-                        ::loop.End();
+                        ::netplay.abort = ::netplay.Text("expired");
                         break;
                 }
             }catch(e);
@@ -160,7 +163,6 @@ class Server extends ::manbow.NetworkServer {
             foreach (chunk in ::network.chunked_icon) 
                 ::network.inst.SendToChild(0,{message = "profile",icon_chunk = chunk});
             ::discord.rpc_set_details("VS online");
-            ::netplay.update = ::netplay.UpdateIdle;
             // ROLLBACK (real-flow arm, host = slot 0): the REAL online path arms
             // the gekko watch — CSS + the vs intro stay on the vanilla delay
             // netcode; the GekkoGameSession is created at Round_Fight by
@@ -177,13 +179,9 @@ class Server extends ::manbow.NetworkServer {
         });
     }
 
+    // ::netplay.WaitAgain() opens a new server afterwards.
     function RejectMatch() {
         SendToChild(0, Reply.No());
-        ::network.Terminate();
-        ::LOBBY.Connect("","","", ::config.network.lobby_name, ::config.network.lobby_name);
-        ::netplay.user_state = ::LOBBY.WAIT_INCOMMING;
-        ::LOBBY.SetLobbyUserState(::netplay.user_state);
-        Open(::config.network.hosting_port,0,false);
     }
 };
 
@@ -203,7 +201,6 @@ class Client extends ::manbow.NetworkClient {
             input_delay = ::setting.network.input_delay
         }
         Afk = @(){message = "afk"}
-        Cancel = @(){message = "nvm"}
     }
 
     constructor() {
@@ -234,6 +231,7 @@ class Client extends ::manbow.NetworkClient {
                 ::network.allow_watch = true;
                 ::network.is_parent_vs = reply.is_parent_vs;
                 ::network.is_watch = true;
+                ::netplay.Enter("start", ::netplay.UpdateIdle);
                 ::network.inst = ::network.inst_connect;
                 ::sound.PlaySE(120);
                 ::loop.Fade(function () {
@@ -271,10 +269,12 @@ class Client extends ::manbow.NetworkClient {
                 local t = {message = "end_vs"};
                 for (local i = 0; i < ::network.client_num; ++i)
                     SendToChild(i,t);
+                ::network.return_code = 0;
                 ::network.Disconnect();
                 return;
             }
-            if (::network.is_watch)Reconnect();
+            if (::network.is_watch)return Reconnect();
+            if (::netplay.phase == "asked" && !::netplay.abort)::netplay.abort = ::netplay.Text("left");
         }.bindenv(this);
         ReceiveFromParent = function(table) {
             try {
@@ -292,11 +292,7 @@ class Client extends ::manbow.NetworkClient {
                         MatchAccepted(table);
                         break;
                     case "no":
-                        ::network.Terminate();
-                        ::netplay.update = ::netplay.UpdateMatch;
-                        ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
-                        ::netplay.user_state = ::LOBBY.MATCHING;
-                        ::LOBBY.SetLobbyUserState(::netplay.user_state);
+                        ::netplay.abort = ::netplay.Text("declined");
                         break;
                 }
             }catch(e);
@@ -329,6 +325,7 @@ class Client extends ::manbow.NetworkClient {
     }
 
     function MatchAccepted(reply) {
+        ::netplay.Enter("start", ::netplay.UpdateIdle);
         ::network.request = null;
         ::network.ready = true;
         ::network.is_parent_vs = true;
@@ -377,15 +374,6 @@ class Client extends ::manbow.NetworkClient {
     function HostAFK() {
         SendToParent(Reply.Afk());
         ::network.Terminate();
-    }
-
-    function CancelRequest() {
-        SendToParent(Reply.Cancel());
-        ::network.Terminate();
-        ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
-        ::netplay.user_state = ::LOBBY.NO_OPERATION;
-        ::LOBBY.SetLobbyUserState(::netplay.user_state);
-        ::netplay.update = ::netplay.UpdateIdle;
     }
 };
 

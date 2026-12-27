@@ -1,6 +1,6 @@
 config = {
     enabled = true
-    simple = false
+    simple = true     // ping and input delay only; false adds the rollback statistics
     great_threshold = 60
     good_threshold = 130
     bad_threshold = 200
@@ -78,6 +78,11 @@ class modifier extends modifier {
 				local pcol = (pv > cfg.bad_threshold) ? COL.ping_bad
 					: (pv > cfg.good_threshold) ? COL.ping_ok : COL.ping_good;
 
+				if (cfg.simple) {
+					parts.append([pv + " ms", pcol]);
+					parts.append(["delay " + s.delay, COL.frame]);
+					if (s.desync > 0)parts.append(["DESYNC", COL.bad]);
+				} else {
 				// sim/render fps: sim is the pinned deterministic 60, render
 				// is the real presented rate (dips under load).
 				local fpscol = (s.rfps >= 58) ? COL.fps_good : COL.fps_bad;
@@ -92,6 +97,7 @@ class modifier extends modifier {
 					parts.append(["ra" + s.runahead, COL.label]);
 				parts.append([s.desync > 0 ? ("DESYNC" + s.desync) : "SYNC",
 					s.desync > 0 ? COL.bad : COL.ok]);
+				}
 
 				if (!diag_done) {
 					diag_done = true;

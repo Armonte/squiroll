@@ -10,6 +10,7 @@ width <- 548;
 class Entry {
     visible = false;
     lock = false;
+    selectable = true;   // false: the cursor passes over it (titles, status lines)
     idx = 0;
     target = null;
     elem = null;
@@ -110,6 +111,7 @@ class Page {
 
 function Create(...) {
     help <- ["B1","ok",null,"B2","return",null,"UD","select"];
+    if (vargv.len() > 1)help.extend([null,"LR","change"]);
     common_cursor <- null;
     common_callback_ok <- null;
     common_callback_cancel <- null;
@@ -143,9 +145,25 @@ function Create(...) {
     };
     anime.action <- this.weakref();
 
+    // A cursor over the entries of a page, on the first one that can be chosen.
+    function CreateIndexCursor(items) {
+        local cursor = this.Cursor(0, items.len(), ::input_all);
+        cursor.se_ok = 0;
+        local first = null;
+        local skip = [];
+        foreach (i,e in items) {
+            skip.push(e.selectable ? 0 : 1);
+            if (e.selectable && first == null)first = i;
+        }
+        if (first != null) {
+            cursor.SetSkip(skip);
+            cursor.val = first;
+        }
+        return cursor;
+    }
+
     function Initialize() {
-        cursor_index <- this.Cursor(0, page[0].item.len(),::input_all);
-        cursor_index.se_ok = 0;
+        cursor_index <- CreateIndexCursor(page[0].item);
 
         cursor_page <- this.Cursor(1, page.len(), ::input_all);
         cursor_page.enable_ok = false;
@@ -208,9 +226,10 @@ function Create(...) {
         cursor_page.Update();
         if (cursor_page.diff) {
             local prev = cursor_index.val;
-            cursor_index <- this.Cursor(0, page[cursor_page.val].item.len(), ::input_all);
-            cursor_index.se_ok = 0;
-            cursor_index.val = cursor_index.item_num <= prev ? cursor_index.item_num - 1 : prev;
+            local items = page[cursor_page.val].item;
+            cursor_index <- CreateIndexCursor(items);
+            if (prev >= items.len())prev = items.len() - 1;
+            if (items[prev].selectable)cursor_index.val = prev;
         }
         
         cursor_index.Update();

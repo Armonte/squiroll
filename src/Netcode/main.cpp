@@ -20,6 +20,7 @@
 #include "lobby.h"
 #include "better_game_loop.h"
 #include "hidden_run.h"
+#include "ui_test.h"
 #include "fast_inflate.h"
 #include "pak_files.h"
 #include "net_optrace.h"
@@ -495,6 +496,7 @@ bool common_init(
 
     init_better_game_loop();
     hidden_run::install();
+    ui_test::install();
     fast_inflate::install();
     pak_files::install();
     net_optrace::install();

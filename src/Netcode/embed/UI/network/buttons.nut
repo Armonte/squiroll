@@ -5,53 +5,33 @@ class Matchmaking extends ::UI.Menu.Entry {
         "EU","NA","SA","Asia"//squiroll lobbies
     ];
     str_label = "";
-
     host = null;
-    state = 0;
 
     constructor (it, s) {
         base.constructor(it);
         str_label = s;
-        state = 0;
     }
 
+    // Choose a room, then go.
     function OnClick() {
         if (lock)return;
-        local btn = this;
-        switch (state) {
-            case 0:
-                ::menu.help.Set(help);
-                target.Update = target.UpdateCommonItem;
-                target.anime.highlight.Set(
-                    btn.elem.val.left,
-                    btn.elem.val.top,
-                    btn.elem.val.right,
-                    btn.elem.val.bottom
-                );
-                target.common_cursor = btn.elem.val.cursor;
-                target.common_callback_ok = function() {
-                    btn.elem.val.Set(btn.elem.val.cursor.val);
-                    anime.highlight.Reset();
-                    btn.state = 1;
-                    btn.elem.label.Set(item_table.current().cancel_match[0]);
-                    ::network.local_device_id = ::input_all.GetLastDevice();
-                    ::netplay.BeginMatchmaking(btn.elem.val.cursor.val,btn.host);
-                    btn = null;
-                };
-                target.common_callback_cancel = function() {
-                    anime.highlight.Reset();
-                    btn.state = 0;
-                    btn = null;
-                }
-                break;
-            case 1:
-                ::netplay.HaltInLobby(); 
-                btn.state = 0;
-                btn.elem.label.Set(item_table.current()[str_label][0]);
-                btn = null;
-                break;
+        local val = elem.val;
+        local hosting = host;
+        ::menu.help.Set(help);
+        target.Update = target.UpdateCommonItem;
+        target.anime.highlight.Set(val.left,val.top,val.right,val.bottom);
+        target.common_cursor = val.cursor;
+        target.common_callback_ok = function() {
+            val.Set(val.cursor.val);
+            anime.highlight.Reset();
+            ::network.local_device_id = ::input_all.GetLastDevice();
+            ::netplay.BeginMatchmaking(val.cursor.val,hosting);
+            val = null;
+        };
+        target.common_callback_cancel = function() {
+            anime.highlight.Reset();
+            val = null;
         }
-        
     }
 
     function Initialize() {
@@ -67,7 +47,8 @@ class Matchmaking extends ::UI.Menu.Entry {
             users = ::UI.Text({
                 str = lang.users[0]
                 x = ::UI.Menu.center
-                dx = @()(::UI.Menu.center - ((width * sx) / 2))
+                left = 0
+                dx = @()::math.fmax(::UI.Menu.center - ((width * sx) / 2), left)
                 y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
             })
             val = ::UI.Enum({
@@ -78,6 +59,8 @@ class Matchmaking extends ::UI.Menu.Entry {
                 blue = 0
             })
         }
+        // Never on top of the label, whatever the language.
+        elem.users.left = elem.label.x + elem.label.width * elem.label.sx + 24;
         local w = 0;
         local h = 0;
         foreach (str in opts) {
@@ -95,41 +78,12 @@ class Matchmaking extends ::UI.Menu.Entry {
     }
 
     function Update() {
-        local able = ::LOBBY.GetNetworkState() != 2;
-        local str = ::format("%s: %s",
+        local online = ::LOBBY.GetNetworkState() == 2;
+        elem.users.Set(::format("%s: %s",
             item_table.current().users[0],
-            able ? "offline" : ::lobby.user_count()+"" 
-        );
-        elem.users.Set(str);
-        local press_able = able && (state == 0 || ::LOBBY.GetLobbyUserState() != ::LOBBY.NO_OPERATION);
-        if (press_able != lock) {
-            lock = press_able;
-            if (lock)Enable();
-            else Disable();
-        }
+            online ? ::lobby.user_count()+"" : "-"
+        ));
         base.Update();
-    }
-
-    function Enable() {
-        if (state != 0 || !lock)return;
-        lock = false;
-        elem.label.red = 1;
-        elem.label.green = 1;
-        elem.label.blue = 1;
-        elem.val.red = 1;
-        elem.val.green = 1;
-        elem.val.blue = 0;
-    }
-
-    function Disable() {
-        if (state != 0 || lock)return;
-        lock = true;
-        elem.label.red = 0.5;
-        elem.label.green = 0.5;
-        elem.label.blue = 0.5;
-        elem.val.red = 0.5;
-        elem.val.green = 0.5;
-        elem.val.blue = 0;
     }
 }
 
@@ -148,45 +102,28 @@ class Open extends Matchmaking {
     }
 }
 
-//class Search extends ::UI.Menu.Struct.Label {
-//    state = 0;
-//    function OnClick() {
-//        if (lock)return;
-//        if (::netplay.SearchInLobby()) {
-//            ::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Matchmaking);
-//        }
-//    }
-//}
-//
-//class Open extends ::UI.Menu.Struct.Label {
-//    function OnClick() {
-//        if (lock)return;
-//        if (::netplay.WaitInLobby()) {
-//            ::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Matchmaking);
-//        }
-//    }
-//}
-
-// Host / join / watch by address. A second press cancels the pending one.
-class Direct extends ::UI.Menu.Struct.Label {
-    kind = null;
-    shown = false;
-
-    function Pending() { return ::netplay.direct == kind; }
-
-    function Update() {
-        local pending = Pending();
-        if (pending != shown) {
-            shown = pending;
-            elem.label.Set(item_table.current()[pending ? "cancel_match" : str_label][0]);
-        }
-        base.Update();
-    }
-
+// The UDP port the lobby and "Host by address" listen on.
+class Port extends ::UI.Menu.Value.String {
     function OnClick() {
         if (lock)return;
-        if (Pending())return ::netplay.CancelDirect();
-        if (::netplay.IsBusy())return ::sound.PlaySE("sys_invalid");
+        local txt = elem.val;
+        local p = ptr;
+        ::Dialog(2, Message(), function(ret) {
+            if (!ret)return;
+            local port = 0;
+            try port = strip(ret).tointeger()
+            catch(e);
+            if (port < 1 || port > 65535)return ::Dialog(0, ::netplay.Text("bad_port"));
+            p.set(port);
+            txt.Set(port + "");
+        }, p.get() + "");
+    }
+}
+
+// Host / join / watch by address.
+class Direct extends ::UI.Menu.Struct.Label {
+    function OnClick() {
+        if (lock)return;
         ::network.local_device_id = ::input_all.GetLastDevice();
         Start();
     }
@@ -200,24 +137,21 @@ class Direct extends ::UI.Menu.Struct.Label {
         ::Dialog(2, item_table.current().input_address[0], function(ret) {
             if (!ret)return;
             local target = ::UI.Network.Buttons.ParseAddress(ret);
-            if (!target)return ::Dialog(0, "Enter an address such as 192.0.2.1:10800");
+            if (!target)return ::Dialog(0, ::netplay.Text("bad_address"));
             ::UI.Network.Buttons.Join(target.host, target.port, watch);
         }, text);
     }
 }
 
 class Host extends Direct {
-    kind = "host";
     function Start() { ::UI.Network.Buttons.StartHost(); }
 }
 
 class Connect extends Direct {
-    kind = "join";
     function Start() { AskAddress(false); }
 }
 
 class Watch extends Direct {
-    kind = "watch";
     function Start() { AskAddress(true); }
 }
 
@@ -235,16 +169,17 @@ function ParseAddress(text) {
 }
 
 function StartHost() {
-    if (::netplay.Host())::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Direct);
-    else ::Dialog(0, "Port " + ::config.network.hosting_port + " is already in use.");
+    if (!::netplay.Host())::Dialog(0, ::format(::netplay.Text("port_used"), ::config.network.hosting_port));
 }
 
 function Join(host, port, watch) {
-    if (::netplay.ConnectDirect(host, port, watch))::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Direct);
-    else ::Dialog(0, "Could not open a connection.");
+    if (!::netplay.ConnectDirect(host, port, watch))::Dialog(0, ::netplay.Text("no_socket"));
 }
 
 class Status extends ::UI.Menu.Struct.Label {
+    selectable = false;
+    colors = [[1,0.35,0.35],[1,0.9,0.3],[0.4,1,0.5]];   // offline, connecting, online
+
     function Initialize() {
         local lang = item_table.current()[str_label];
         elem = {
@@ -265,19 +200,9 @@ class Status extends ::UI.Menu.Struct.Label {
     }
 
     function Update() {
-        local c = [0,0,0];
         local state = ::LOBBY.GetNetworkState();
-        switch (state) {
-            case 0:
-            case 1:
-            case 2:
-                c[state] = 1;
-                break;
-            default:
-                state = 0;
-                break;
-        }
-        c[state] = 1;
+        if (state < 0 || state > 2)state = 0;
+        local c = colors[state];
         foreach (i,k in ["red","green","blue"]) {
             elem.val[k] = c[i];
         } 
@@ -285,114 +210,3 @@ class Status extends ::UI.Menu.Struct.Label {
         base.Update();
     }
 }
-
-//class Change extends ::UI.Menu.Entry {
-//    help = ["B1","ok",null,"B2","cancel",null,"LR","change"];
-//    room_title = [
-//        "Free","Novice","Veteran",
-//        "EU","NA","SA","Asia"
-//    ];
-//    str_label = "";
-//
-//    constructor (it, s) {
-//        base.constructor(it);
-//        str_label = s;
-//    }
-//
-//    function OnClick() {
-//        if (lock)return;
-//        local e = elem.val;
-//        ::menu.help.Set(help);
-//        target.Update = target.UpdateCommonItem;
-//        target.anime.highlight.Set(e.left,e.top,e.right,e.bottom);
-//        target.common_cursor = e.cursor;
-//        target.common_callback_ok = function() {
-//            ::netplay.SetLobby(e.cursor.val);
-//            e.Set(e.cursor.val);
-//            anime.highlight.Reset();
-//            e = null;
-//        };
-//        target.common_callback_cancel = function() {
-//            anime.highlight.Reset();
-//            e = null;
-//        }
-//    }
-//
-//    function Initialize() {
-//        local lang = item_table.current();
-//        local opts = room_title;
-//        if (::debug.dev())opts.push("Dev");
-//        elem = {
-//            label = ::UI.Text({
-//                str = lang[str_label][0]
-//                x = ::UI.Menu.left
-//                y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
-//            })
-//            users = ::UI.Text({
-//                str = lang.users[0]
-//                x = ::UI.Menu.center
-//                dx = @()(::UI.Menu.center - ((width * sx) / 2))
-//                y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
-//            })
-//            val = ::UI.Enum({
-//                values = opts
-//                cursor = this.Cursor(1,opts.len(),::input_all)
-//                x = ::UI.Menu.right
-//                y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
-//                blue = 0
-//            })
-//        }
-//        local w = 0;
-//        local h = 0;
-//        foreach (str in opts) {
-//            elem.val.Set(str);
-//            if (elem.val.width > w)w = elem.val.width;
-//            if (elem.val.height > h)h = elem.val.height;
-//        }
-//        elem.val.x -= (w * elem.val.sx);
-//        elem.val.left = elem.val.x - 8;
-//        elem.val.right = elem.val.x + w + 8;
-//        elem.val.top = elem.val.y + 10;
-//        elem.val.bottom = elem.val.top + h + 3;
-//        elem.val.cursor.val = room_title.find(::config.network.lobby_name);
-//        if (lock) {
-//            foreach (k,e in elem) {
-//                if (k == "users")continue;
-//                e.red *= 0.5;
-//                e.green *= 0.5;
-//                e.blue *= 0.5;
-//            }
-//        }
-//    }
-//
-//    function Update() {
-//        local str = ::format("%s: %s",
-//            item_table.current().users[0],
-//            ::LOBBY.GetNetworkState() != 2 ? "offline" : ::lobby.user_count()+"" 
-//        );
-//        elem.users.Set(str);
-//        base.Update();
-//    }
-//
-//    function Enable() {
-//        if (!lock)return;
-//        lock = false;
-//        foreach (k,e in elem) {
-//            if (k == "users")continue;
-//            e.red *= 2;
-//            e.green *= 2;
-//            e.blue *= 2;
-//        }
-//    }
-//
-//    function Disable() {
-//        if (lock)return;
-//        lock = true;
-//        foreach (k,e in elem) {
-//            if (k == "users")continue;
-//            e.red *= 0.5;
-//            e.green *= 0.5;
-//            e.blue *= 0.5;
-//        }
-//    }
-//}

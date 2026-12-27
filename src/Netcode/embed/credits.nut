@@ -35,7 +35,7 @@ local item_table = {
         taku = ["Takuneru"],caba = ["cabadmdp"]
         armonte = ["armonte"],tom = ["-tom-"]
         fear = ["fearnagae"],penguin = ["JustAPenguin"]
-        rest = ["and to all who helped test the early releases(jp)"]
+        rest = ["and to all who helped test the early releases"]
     }
     lang1 = {
         zero = ["zero318"],khang = ["khangaroo"]

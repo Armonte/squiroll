@@ -236,6 +236,7 @@ class Sprite extends ::UI.Menu.Entry {
 };
 
 class TitleSprite extends Sprite {
+    selectable = false;
     constructor (t, l, tp, h, w) {
         base.constructor(
             ::UI.Menu.center - (w /2), 
@@ -246,6 +247,7 @@ class TitleSprite extends Sprite {
 };
 
 class Title extends ::UI.Menu.Entry {
+    selectable = false;
     str_label = "";
     constructor (s) {
         base.constructor({});
@@ -268,6 +270,7 @@ class Title extends ::UI.Menu.Entry {
 };
 
 class Header extends ::UI.Menu.Entry {
+    selectable = false;
     str_label = "";
     constructor(it, s) {
         base.constructor(it);

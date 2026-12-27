@@ -1,64 +1,66 @@
 room_name <- ["Free","Novice","Veteran","EU","NA","SA","Asia","Dev"];
-help_prompt <- ["B1","ok",null,"B2","cancel"];
-help_cancel <- ["B2","cancel"];
 
 ::manbow.CompileFile("squiroll/network/netplay_core.nut",this);
 ::manbow.CompileFile("squiroll/network/netplay_update.nut",this);
 
 Init();
 
-function WaitInLobby() {
-    //if (::LOBBY.GetNetworkState() != 2){
-    //    ::print("Lobby is offline\n");
-    //    return false;
-    //}
-    //::LOBBY.SetExternalPort(::config.network.hosting_port);
-    //::LOBBY.SetUserData("" + ::config.network.hosting_port);
-    //upnp_timeout = 0;
-    //if (!::config.network.upnp)::LOBBY.SetLobbyUserState(::LOBBY.WAIT_INCOMMING);
-    //user_state  = ::LOBBY.WAIT_INCOMMING;
-    //::network.use_lobby = true;
-    //::network.StartupServer(::config.network.hosting_port,0);
-    //::lobby.inc_user_count();
-    local srv = Server();
-    if (!srv.Open(::config.network.hosting_port,0,true))return false;
-    update = UpdateMatch;
-    return true;
+// What online play is doing between the network menu and the match. The menu is
+// locked while this is set, the popups show it, and B always goes back.
+//   "lobby"  connecting to the lobby server
+//   "wait"   hosting in the lobby             "find"   looking for a host
+//   "meet"   found one, connecting to it
+//   "prompt" somebody asks for a match        "asked"  waiting for their answer
+//   "host" / "join" / "watch"                 the same by address
+//   "start"  the match (or the stream) is loading
+phase <- null;
+abort <- null;     // a reason to give up, set from inside a network callback
+
+function IsBusy() {
+    return phase != null;
 }
 
-function SearchInLobby() {
-    //if (::LOBBY.GetNetworkState() != 2) {
-    //    ::print("Lobby is offline\n");
-    //    return false;
-    //}
-    //::LOBBY.SetExternalPort(::config.network.hosting_port);
-    //::LOBBY.SetUserData("" + ::config.network.hosting_port);
-    //user_state = ::LOBBY.MATCHING;
-    //::LOBBY.SetLobbyUserState(user_state);
-    local srv = Client();
-    if(!srv.JoinLobby())return false;
-    update = UpdateMatch;
-    return true;
+function Enter(name, func) {
+    phase = name;
+    update = func;
+    timeout = 0;
 }
 
-function HaltInLobby() {
-    if(user_state == ::LOBBY.WAIT_INCOMMING)::lobby.dec_user_count();
-    ::LOBBY.SetLobbyUserState(::LOBBY.NO_OPERATION);
+// Give up whatever is pending and go back to the menu.
+function Stop(message = null) {
+    if (!phase)return;
+    if (phase == "asked")try ::network.inst.SendToParent({message = "nvm"}) catch(e);
+    if (user_state == ::LOBBY.WAIT_INCOMMING)::lobby.dec_user_count();
+    user_state = ::LOBBY.NO_OPERATION;
+    ::LOBBY.SetLobbyUserState(user_state);
     ::network.Terminate();
-    //::loop.End();
+    phase = null;
     update = UpdateIdle;
+    if (message)::Dialog(0, message);
+}
+
+// The menu closes: for a match, or because the player leaves it.
+function Leave() {
+    if (phase && phase != "start")return Stop();
+    phase = null;
+    user_state = ::LOBBY.NO_OPERATION;
 }
 
 function BeginMatchmaking(lobby,host = true) {
     SetLobby(lobby);
-    update = function() {
-        if (timeout++ > 360) HaltInLobby();
-        if (::LOBBY.GetNetworkState() != 2)return;
-        timeout = 0;
-        if (host)WaitInLobby();
-        else SearchInLobby();
-        ::UI.Popup.Utility.Notification.Top(::UI.Network.Dialog.Matchmaking);
-    }
+    Enter("lobby", function() {
+        if (::input_all.b1 == 1)return Stop();
+        if (::LOBBY.GetNetworkState() != 2) {
+            Check();
+            if (timeout++ > 600)Stop(Text("lobby_failed"));
+            return;
+        }
+        if (host) {
+            if (!Server().Open(::config.network.hosting_port,0,true))
+                return Stop(::format(Text("port_used"), ::config.network.hosting_port));
+            Enter("wait", UpdateMatch);
+        } else if (Client().JoinLobby())Enter("find", UpdateMatch);
+    });
 }
 
 function SetLobby(idx) {
@@ -68,11 +70,7 @@ function SetLobby(idx) {
     ::LOBBY.Close();
 }
 
-// Direct (by address) connections. `direct` is what we are waiting for:
-// null, "host", "join" or "watch".
-direct <- null;
-direct_error <- null;
-
+// Direct (by address) connections.
 function Host() {
     ::network.use_lobby = false;
     ::punch.reset_ip();
@@ -80,9 +78,7 @@ function Host() {
         ::network.Terminate();
         return false;
     }
-    direct = "host";
-    direct_error = null;
-    update = UpdateWaitServer;
+    Enter("host", UpdateWaitServer);
     return true;
 }
 
@@ -99,30 +95,8 @@ function ConnectDirect(addr,port,watch) {
         ::network.Terminate();
         return false;
     }
-    direct = watch ? "watch" : "join";
-    direct_error = null;
-    timeout = 0;
-    update = UpdateDirectJoin;
+    Enter(watch ? "watch" : "join", UpdateDirectJoin);
     return true;
-}
-
-function CancelDirect() {
-    if (!direct)return;
-    direct = null;
-    update = UpdateIdle;
-    // Once connected, tell the host instead of letting it time out.
-    if (::network.inst && !::network.ready && ::network.request)
-        try ::network.inst.SendToParent({message = "nvm"}) catch(e);
-    ::network.Terminate();
-}
-
-function FailDirect(message) {
-    CancelDirect();
-    direct_error = message;
-}
-
-function IsBusy() {
-    return update != null && update != UpdateIdle;
 }
 
 function FoundMatch() {
@@ -148,23 +122,23 @@ function IsConnecting() {
     return 0;
 }
 
-function IsHostAfk() {
-    if (timeout++ < 1800)return false;
-    ::print("host is afk\n");
-    ::network.HostAFK();
+// Look for another host after one that did not answer.
+function SearchAgain() {
     ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
-    ::LOBBY.SetLobbyUserState(::LOBBY.MATCHING);
-    update = UpdateMatch;
-    timeout = 0;
-    return true;
+    user_state = ::LOBBY.MATCHING;
+    ::LOBBY.SetLobbyUserState(user_state);
+    Enter("find", UpdateMatch);
 }
 
-function MatchCancelled() {
+// Listen again after a request that came to nothing.
+function WaitAgain() {
+    ::network.Terminate();
     ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
     user_state = ::LOBBY.WAIT_INCOMMING;
     ::LOBBY.SetLobbyUserState(user_state);
-    ::network.StartupServer(::config.network.hosting_port, 0);
-    update = UpdateMatch;
+    if (!::network.StartupServer(::config.network.hosting_port, 0))
+        return Stop(::format(Text("port_used"), ::config.network.hosting_port));
+    Enter("wait", UpdateMatch);
 }
 
 function GetHost(str) {
@@ -175,4 +149,39 @@ function GetHost(str) {
     ret.port = str.slice(delim+1);
     return ret;
 }
+
+// ---- texts ----
+
+function Text(key) {
+    return ::menu.network.item_table.current()[key][0];
+}
+
+function OpponentName() {
+    local name = ::network.request ? ::network.request.name : "";
+    return name == "" || ::setting.network.hide_opponent_name ? Text("opponent") : name;
+}
+
+// The line at the top of the screen, null when there is nothing to say.
+function StatusText() {
+    switch (phase) {
+        case "lobby": return Text("lobby_connecting");
+        case "wait": return Text("wait_match");
+        case "find": return Text("find_match");
+        case "meet":
+        case "join":
+        case "watch": return Text("joining");
+        case "host":
+            local str = Text("wait_match") + "\\n";
+            if (!::setting.network.hide_ip && ::punch.ip_available())return str + ::punch.get_ip();
+            return str + "port " + ::config.network.hosting_port;
+    }
+    return null;
+}
+
+// The box in the middle, null when nobody asks for a match.
+function RequestText() {
+    if (!::network.request || (phase != "prompt" && phase != "asked"))return null;
+    return ::format(Text(phase), OpponentName(), ::network.GetDelay(), ::math.fmax(0, 30 - timeout / 60).tointeger());
+}
+
 ::loop.AddTask(this);

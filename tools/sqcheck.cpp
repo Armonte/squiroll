@@ -28,6 +28,30 @@ static void compile_error_handler(HSQUIRRELVM /*v*/, const SQChar* desc,
     g_failed = 1;
 }
 
+// The game's own compiler reads scripts as Shift-JIS, this one does not. UTF-8
+// Japanese then breaks there only: the last byte of a character can swallow the
+// closing quote, or the end of the line. Write such strings as \x escapes.
+static void check_shift_jis(const char* path, const unsigned char* s) {
+    int line = 1;
+    bool in_string = false, in_comment = false;
+    unsigned char prev = 0;
+    for (; *s; prev = *s, ++s) {
+        if (*s == '\n') { ++line; in_string = in_comment = false; continue; }
+        if (!in_comment && *s == '"' && prev != '\\') in_string = !in_string;
+        if (!in_string && s[0] == '/' && s[1] == '/') in_comment = true;
+        bool wide = s[0] >= 0xE3 && s[0] <= 0xE9 && s[1] >= 0x80 && s[1] < 0xC0 && s[2] >= 0x80 && s[2] < 0xC0;
+        if (!wide) continue;
+        bool line_end = s[2] >= 0x81 && s[2] <= 0x9F && (s[3] == '\n' || s[3] == '\r');
+        if (in_string || line_end) {
+            fprintf(stderr, "sqcheck: %s(%d): UTF-8 Japanese %s; the game reads Shift-JIS\n", path, line,
+                    in_string ? "in a string" : "at the end of a line");
+            g_failed = 1;
+            return;
+        }
+        s += 2;
+    }
+}
+
 static int check_file(HSQUIRRELVM v, const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) {
@@ -44,6 +68,7 @@ static int check_file(HSQUIRRELVM v, const char* path) {
     fclose(f);
 
     g_current_file = path;
+    check_shift_jis(path, (const unsigned char*)buf);
     SQRESULT r = sq_compilebuffer(v, buf, (SQInteger)len, path, /*raiseerror=*/SQTrue);
     free(buf);
 
@@ -80,5 +105,5 @@ int main(int argc, char** argv) {
     }
 
     sq_close(v);
-    return any_fail ? 1 : 0;
+    return any_fail || g_failed ? 1 : 0;
 }

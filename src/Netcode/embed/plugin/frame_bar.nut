@@ -694,7 +694,7 @@ class modifier extends modifier {
     }
 
     function Enabled(param) {
-        local enabled = (param.game_mode == 40 || ::replay.GetState() == ::replay.PLAY);
+        local enabled = (param.game_mode == 40 || (::replay.GetState() == ::replay.PLAY && !::network.is_watch));
         if (param.game_mode == 40) {
             local practicerestart = PracticeRestart;
             function PracticeRestart() {

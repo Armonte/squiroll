@@ -15,6 +15,7 @@
 class Text extends ::manbow.String {
 	str = "";
     max_length = 576;
+    left = 0;
     font = ::font.system;
     dx = null;
     dy = null;
@@ -57,7 +58,6 @@ class LiveText extends Text {
 class Enum extends Text {
     values = null;
     cursor = null;
-    left = 0;
     right = 0;
     bottom = 0;
     top = 0;

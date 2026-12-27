@@ -10,109 +10,102 @@ function Check() {
 }
 
 function Update() {
-    if(user_state == ::LOBBY.NO_OPERATION)Check();
-    if(update)update();
+    if (abort) {
+        local reason = abort;
+        abort = null;
+        Stop(reason);
+    }
+    // Stay in the lobby between matches, never during one.
+    if (!phase && !::network.inst)Check();
+    if (update)update();
 }
 
 function UpdateIdle() {
     ::punch.ignore_ping();
 }
 
+// Hosting: somebody asks for a match.
 function UpdatePrompt() {
-    timeout++;
-    if (!::network.request) {   // cancelled by the other player
-        update = UpdateMatch;
-        return;
-    }
+    if (!::network.request)return WaitAgain();   // cancelled by the other player
     if (::setting.network.auto_accept || ::input_all.b0 == 1) {
         // Once only: the request is used up while the screen fades.
-        update = UpdateIdle;
+        Enter("start", UpdateIdle);
         ::network.AcceptMatch();
         return;
     }
     if (::input_all.b1 == 1) {
         ::network.RejectMatch();
-        update = UpdateMatch;
+        return WaitAgain();
     }
+    // The other side gives up after 30 s and says so; this is for when it cannot.
+    if (timeout++ > 2100)Stop(Text("expired"));
 }
 
+// In the lobby, waiting or looking.
 function UpdateMatch() {
-    if (::network.request) {
-        update = UpdatePrompt;
-        return;
-    }
-    if (::input_all.b1 == 1)HaltInLobby();
+    if (::input_all.b1 == 1)return Stop();
+    if (phase == "wait" && ::network.request)return Enter("prompt", UpdatePrompt);
 
     if (::config.network.upnp &&
         ::LOBBY.GetLobbyUserState() == ::LOBBY.NO_OPERATION &&
         (::UPnP.GetAsyncState() == 2 || upnp_timeout++ > 360)
     ) {
-        ::LOBBY.SetLobbyUserState(::LOBBY.WAIT_INCOMMING);
+        ::LOBBY.SetLobbyUserState(user_state);
     }
 
     if (IsConnecting() == 2)return;
     else timeout = 0;
-   
+
     local host = FoundMatch();
     if (host) {
-        ::LOBBY.SetLobbyUserState(::LOBBY.NO_OPERATION);
         ::print("match found\n");
-        ::network.Terminate();
         local port = ::LOBBY.GetMatchUserData();
         local target = GetHost(host);
         Connect(target.ip,port.tointeger(),0);
-        update = UpdateMatchFound;
+        Enter("meet", UpdateMatchFound);
     }
 }
 
+// Connecting to the host the lobby found, then waiting for its answer.
 function UpdateMatchFound() {
-    if (::input_all.b1 == 1) {
-        if (user_state == 102)::lobby.dec_user_count();
-        if (::network.request)::network.CancelRequest();
-        else {
-            ::LOBBY.SetLobbyUserState(::LOBBY.NO_OPERATION);
-            ::network.Terminate();
-            ::loop.End();
-        }
-        update = UpdateIdle;
-        return;
-    }
-    if (::network.request) {
-        if (IsHostAfk())update = UpdateMatch;
-    }else {
+    if (::input_all.b1 == 1)return Stop();
+    if (phase == "meet") {
+        if (::network.request)return Enter("asked", UpdateMatchFound);
         if (!::network.inst && timeout++ > 360) {
-            ::LOBBY.SetLobbyUserState(user_state);
             ::print("match connection fail\n");
             ::network.Terminate();
-            timeout = 0;
-            update = UpdateMatch;
+            Enter("find", UpdateMatch);
+            ::LOBBY.SetLobbyUserState(user_state);
         }
+        return;
+    }
+    if (timeout++ > 1800) {
+        ::print("host is afk\n");
+        ::network.HostAFK();
+        SearchAgain();
     }
 }
 
 function UpdateWaitServer() {
+    if (::input_all.b1 == 1)return Stop();
     if (::network.request) {
-        direct = null;
+        Enter("start", UpdateIdle);
         ::network.AcceptMatch();
-        update = UpdateIdle;
     }
 }
 
 function UpdateDirectJoin() {
     // The match (or the stream, for a spectator) is starting.
-    if (::network.ready || (::network.is_watch && ::network.inst)) {
-        direct = null;
-        update = UpdateIdle;
-        return;
-    }
+    if (::network.ready || (::network.is_watch && ::network.inst))return Enter("start", UpdateIdle);
+    if (::input_all.b1 == 1)return Stop();
     switch (::network.return_code) {
-        case 1: return FailDirect(::menu.common.GetMessageText("error_busy"));
-        case 2: return FailDirect(::menu.common.GetMessageText("error_version"));
-        case 3: return FailDirect(::menu.common.GetMessageText("error_watch"));
-        case 4: return FailDirect(::menu.common.GetMessageText("error_ready"));
-        case 5: return FailDirect("This player has blocked you.");
+        case 1: return Stop(::menu.common.GetMessageText("error_busy"));
+        case 2: return Stop(::menu.common.GetMessageText("error_version"));
+        case 3: return Stop(::menu.common.GetMessageText("error_watch"));
+        case 4: return Stop(::menu.common.GetMessageText("error_ready"));
+        case 5: return Stop(Text("blocked"));
     }
     // 15 s without an answer, or 30 s connected without the host accepting.
     if (timeout++ > (::network.inst ? 1800 : 900))
-        FailDirect(::network.inst ? "The host did not accept the match." : "No answer from the host.");
+        Stop(Text(::network.inst ? "expired" : "no_answer"));
 }

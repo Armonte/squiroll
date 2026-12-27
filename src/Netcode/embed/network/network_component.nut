@@ -110,7 +110,7 @@ GetDelay <- @()func_get_delay();
 // entry points the auto_connect test path (boot.nut) and netplay.Host()/Connect()
 // still call; wire them to the new classes so delay netcode (and the gekko watch
 // armed over it) actually connects. The real-flow path goes through
-// netplay.WaitInLobby/SearchInLobby -> Server.Open/Client.Join directly.
+// netplay.BeginMatchmaking -> Server.Open/Client.JoinLobby directly.
 function StartupServer(port,mode) {
 	local srv = ::netplay.Server();
 	// mode 1 = ask the lobby server for this PC's public address (direct host)
@@ -124,10 +124,6 @@ function StartupClient(addr,port,mode) {
 
 function HostAFK() {
     inst.HostAFK();
-}
-
-function CancelRequest() {
-    inst.CancelRequest();	
 }
 
 function AcceptMatch() {
