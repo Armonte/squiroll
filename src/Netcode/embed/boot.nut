@@ -112,6 +112,7 @@ function OverrideCSSForAutoConnect() {
         ::print("[squiroll boot] dual: vs.Initialize (intro runs vanilla); "
                 + "watch_for_fight_dual idx=" + our_slot + "\n");
         ::vs.Initialize(param);
+        ::setting.network.gekko_set_delays(::setting.network.input_delay, ::setting.network.input_delay);
         ::setting.network.gekko_watch_for_fight_dual(our_slot);
     };
 }
@@ -175,7 +176,7 @@ function Initialize() {
             return;
         }
 
-        if (auto_connect == "menu_host" || auto_connect.find("lobby_") == 0 || auto_connect == "menu_join" || auto_connect == "menu_watch" || auto_connect.find("replay:") == 0) {
+        if (auto_connect == "menu_host" || auto_connect.find("lobby_") == 0 || auto_connect == "menu_join" || auto_connect == "menu_watch" || auto_connect == "menu_options" || auto_connect.find("replay:") == 0) {
             ::menu.title.Initialize();
             if (auto_connect.find("replay:") != 0) ::menu.network.Initialize();
             ::manbow.CompileFile("squiroll/test_driver.nut", {});

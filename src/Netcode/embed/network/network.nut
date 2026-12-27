@@ -25,6 +25,8 @@ add(
     ,"auto_accept",["Skip request(jp)","false","true"],["Skip request","false","true"]
     ,"cancel_match",["Cancel standby(jp)"],["Cancel standby"]
 
+    ,"input_delay",["Input delay(jp)","0","1","2","3","4","5","6","7","8","9"],["Input delay","0","1","2","3","4","5","6","7","8","9"]
+
     ,"match_found",["Match found!(jp)"],["Match found!"]
 );
 
@@ -51,6 +53,7 @@ local Ptr = @(i)::UI.Config.VanillaPTR(::config.network,i);
     )
     ::UI.Menu.Page(
         ::UI.Menu.Struct.TitleSprite(title,800,416,64,224)
+        ,::UI.Menu.Enum.Enum(item_table,"input_delay",p("input_delay","input_delay"))
         ,bol("hide_ip","hide_ip","hide_ip")
         ,bol("share_ip","share_watch_ip","share_watch_ip")
         ,bol("hide_name","hide_opponent_name","hide_name")

@@ -66,6 +66,7 @@ const char* get_peer_ip();
 int32_t get_peer_port();
 int32_t get_device_id();
 bool    get_gekko_enabled();
+int32_t get_input_delay();
 
 bool get_cache_rsa_enabled();
 float get_timer_leniency();

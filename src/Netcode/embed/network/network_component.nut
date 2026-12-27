@@ -36,6 +36,8 @@ ready <- false;//N
 // the result in the "yes" handshake so both sides arm identically. A peer that
 // never advertises `rollback_wanted` (vanilla / older squiroll) resolves to delay.
 use_rollback <- false;
+// Input delay the opponent plays with, from the handshake.
+peer_delay <- 0;
 
 function Initialize() {
     ready = false;

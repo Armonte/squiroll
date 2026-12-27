@@ -4,6 +4,8 @@
 // connection; it never writes battle state.
 // SQUIROLL_AUTO_CONNECT=lobby_host / lobby_join: the same through the lobby server in netcode.ini
 // (lobby_ignore: a host that never answers the request).
+// SQUIROLL_AUTO_CONNECT=menu_options: choose the next value of two options in the network menu and
+// report what the setting became; a second start shows whether it was saved.
 // SQUIROLL_AUTO_CONNECT=replay:<file>: play that replay back and report the same.
 local driver = {
     ticks = 0
@@ -14,6 +16,18 @@ local driver = {
         if (!started && ticks == 120) {
             started = true;
             local mode = ::setting.network.auto_connect;
+            if (mode == "menu_options") {
+                foreach (name in ["input_delay", "hide_name"]) foreach (p in ::menu.network.page) foreach (it in p.item) {
+                    if (!("str_label" in it) || it.str_label != name) continue;
+                    local before = it.ptr.get(), shown = it.elem.val.cursor.val;
+                    it.OnClick();
+                    it.elem.val.cursor.val = (shown + 1) % it.elem.val.values.len();
+                    ::menu.network.common_callback_ok();
+                    ::menu.network.Update = ::menu.network.UpdateMain;
+                    ::print("[testdrv] option " + name + ": was " + before + " (shown " + shown + "), now " + it.ptr.get() + "\n");
+                }
+                return;
+            }
             if (mode.find("replay:") == 0) {
                 local param = ::vs.InitializeParam();
                 if (!::replay.Load(mode.slice(7))) {

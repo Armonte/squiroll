@@ -168,7 +168,8 @@ static volatile uint32_t g_wd_adv_rb_n  = 0;         // rollback advances (total
 static int g_cs_every = 30;             // frames between cross-peer checksums
 static int g_ds_run = 0, g_ds_last = -1;  // consecutive checksum mismatches this match
 static volatile uint32_t g_desync_total = 0;         // confirmed desyncs (HUD)
-static int               g_local_delay  = 2;         // gekko local input delay (HUD)
+static int               g_local_delay  = 0;         // input delay in frames, each player's own choice
+static int               g_remote_delay = 0;         // the opponent's
 static int               g_runahead     = 0;         // gekko runahead (HUD)
 
 // Read an integer env var with a default (small helper for the net knobs).
@@ -945,6 +946,12 @@ static SQInteger gekko_vec3_register(HSQUIRRELVM vm) {
 // counts, frame is the current gekko frame, desync the confirmed count.
 // How far ahead of the remote this peer is running, for the game loop's time
 // sync. 0 when there is no live session (solo, or before the handshake).
+void set_delays(int own, int theirs) {
+    // The opponent's number came over the network.
+    g_local_delay  = own    < 0 ? 0 : own    > 9 ? 9 : own;
+    g_remote_delay = theirs < 0 ? 0 : theirs > 9 ? 9 : theirs;
+}
+
 float frames_ahead() {
     return (g_session && !g_solo) ? gekko_frames_ahead(g_session) : 0.0f;
 }
@@ -1327,10 +1334,10 @@ static unsigned char prediction_window() {
     if (w < 0) {
         char b[8] = {0};
         DWORD n = GetEnvironmentVariableA("SQUIROLL_PREDICTION_WINDOW", b, sizeof b);
-        w = (n > 0) ? atoi(b) : 10;
+        w = (n > 0) ? atoi(b) : 8;
         if (w < 0) w = 0;
         if (w > 60) w = 60;
-        if (w != 10) log_printf("[gekko_bridge] prediction window overridden to %d\n", w);
+        if (w != 8) log_printf("[gekko_bridge] prediction window overridden to %d\n", w);
     }
     return (unsigned char)w;
 }
@@ -2146,7 +2153,8 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
 
 void load_state_from_buf(const void* buf, uint32_t len) {
     if (len < sizeof(SaveHeader)) {
-        log_printf("gekko_bridge::load_state: undersized blob (%u)\n", len);
+        log_printf("!! gekko_bridge::load_state: undersized blob (%u)\n", len);
+        snapshot_ring::set_failed();   // the frames that follow would start from the wrong state
         return;
     }
     const SaveHeader* hdr = static_cast<const SaveHeader*>(buf);
@@ -3971,13 +3979,11 @@ bool init(uint8_t local_player_idx)
     if (g_runahead < 0) g_runahead = 0;
     if (g_runahead > 15) g_runahead = 15;
     gekko_set_runahead(g_session, (uint8_t)g_runahead);
-    g_local_delay = env_int("SQUIROLL_LOCAL_DELAY", 2);
-    if (g_local_delay < 0) g_local_delay = 0;
-    if (g_local_delay > 9) g_local_delay = 9;
-    log_printf("[gekko_bridge] net knobs: runahead=%d local_delay=%d\n",
-               g_runahead, g_local_delay);
+    log_printf("[gekko_bridge] net knobs: runahead=%d local_delay=%d remote_delay=%d\n",
+               g_runahead, g_local_delay, g_remote_delay);
 
     g_local_idx = local_player_idx;
+    g_trace_frame = -1;   // a rematch starts at frame 0 again
     for (int i = 0; i < 2; ++i) {
         if (i == local_player_idx) {
             gekko_add_actor(g_session, GekkoLocalPlayer, nullptr);
@@ -4930,9 +4936,10 @@ bool catch_up_due(uint32_t tick_us) {
     if (since < 4) return false;                        // 25% faster at most
     GekkoNetworkStats ns = {};
     gekko_network_stats(g_session, (uint8_t)(1 - g_local_idx), &ns);
-    // Level peers: the newest remote input is at most our frame plus the input
-    // delay, which is the same on both sides. Network delay only lowers it.
-    if (ns.remote_last_input_frame - g_trace_frame - g_local_delay < 2) return false;
+    // GekkoNet keeps the peers where both roll back equally deep, which puts the
+    // newest remote input at most the average of the two delays past our frame.
+    // Network delay only lowers it.
+    if (2 * (ns.remote_last_input_frame - g_trace_frame) - g_local_delay - g_remote_delay < 4) return false;
     since = 0;
     return true;
 }
@@ -5246,13 +5253,17 @@ bool tick(bool extra) {
     const int input_frame = g_trace_frame + 1 + (std::max)(g_local_delay, g_lockstep_delay);
     const bool match_ending = !g_solo && g_matchend_latch >= 0 &&
                               input_frame > g_matchend_latch + MATCH_END_TAIL;
+    // Nothing is held on the very first frame, as with any delay above 0. The
+    // opponent's game assumes the same until it hears from us, so frame 0 is
+    // never rolled back: there is no state from before it to go back to.
+    const bool first_frame = !g_solo && input_frame == 0;
     if (g_session_started && !lockstep_draining && !match_ending) {
         if (g_fake_input) {
             // Test harness: generated inputs. Each player draws from its
             // own stream — for solo we add both; for dual each peer adds
             // only its own (the other arrives over the network), and the
             // per-player seeding keeps the streams identical cross-peer.
-            uint16_t mine = fake_input_gen(g_local_idx);
+            uint16_t mine = first_frame ? 0 : fake_input_gen(g_local_idx);
             // [addin] the OWNER's true input stream as handed to gekko.
             // Cross-referencing against the PEER's icring (what its sim
             // consumed for this player) shows whether gekko delivered the
@@ -5272,7 +5283,7 @@ bool tick(bool extra) {
                 gekko_add_local_input(g_session, 1, &other);
             }
         } else {
-            uint16_t my_input = read_local_input_bits();
+            uint16_t my_input = first_frame ? 0 : read_local_input_bits();
             gekko_add_local_input(g_session, g_local_idx, &my_input);
             // Solo stress session: both players are local, so drive the
             // second one too.

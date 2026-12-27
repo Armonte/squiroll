@@ -119,14 +119,14 @@ int main(int argc, char** argv) {
             g_self = i;
             gekko_create(&p[i].s, GekkoGameSession);
             GekkoConfig c = {};
-            c.num_players = 2; c.input_prediction_window = 10; c.input_size = 2;
+            c.num_players = 2; c.input_prediction_window = 8; c.input_size = 2;
             c.state_size = 64; c.desync_detection = true; c.sparse_saving_depth = (unsigned char)sparse;
             gekko_start(p[i].s, &c);
             gekko_net_adapter_set(p[i].s, &ad);
             for (int h = 0; h < 2; ++h) {
                 int other = 1 - i; GekkoNetAddress a = {&other, 4};
                 const int handle = gekko_add_actor(p[i].s, h == i ? GekkoLocalPlayer : GekkoRemotePlayer, h == i ? nullptr : &a);
-                if (h == i) { p[i].local = handle; gekko_set_local_delay(p[i].s, handle, 2); }
+                if (h == i) { p[i].local = handle; gekko_set_local_delay(p[i].s, handle, (unsigned char)(rnd() * 5)); }
             }
         }
         for (int f = 0; f < 3000; ++f) {

@@ -486,13 +486,14 @@ void Gekko::GameSession::HandleReceivedInputs()
             auto& input_q = _msg.GetNetPlayerQueue(handle);
             const Frame min_frame = last_added - (i32)input_q.size() + 1;
             const Frame current_frame = GetSessionFrame();
-            const Frame local_delay = (Frame)GetMinLocalDelay();
             for (int i = last_recv; i <= last_added; i++) {
                 if (i >= min_frame) {
                     int current_idx = i - min_frame;
                     u8* input = input_q[current_idx].get();
                     _sync.AddRemoteInput(handle, input, i);
-                    const i8 local_adv = (i8)(current_frame - i - local_delay);
+                    // No delay term: with different delays the peers then settle
+                    // where both roll back equally deep, not where the clocks match.
+                    const i8 local_adv = (i8)(current_frame - i);
                     _msg.SendInputAck(handle, i, local_adv);
                 }
             }
@@ -500,7 +501,7 @@ void Gekko::GameSession::HandleReceivedInputs()
             // inputs arrive. Sampled every frame it also grows with network
             // jitter, and both peers slowed down at once.
             if (last_added >= last_recv) {
-                remote->adv_history.SetLocalAdvantage((i8)(current_frame - last_added - local_delay));
+                remote->adv_history.SetLocalAdvantage((i8)(current_frame - last_added));
             }
         }
     }

@@ -206,6 +206,7 @@ static inline void set_network_constants(HSQUIRRELVM v) {
     sq_setinteger(v, _SC("peer_port"), get_peer_port());
     sq_setinteger(v, _SC("device_id"), get_device_id());
     sq_setbool(v, _SC("gekko_enabled"), get_gekko_enabled());
+    sq_setinteger(v, _SC("input_delay"), get_input_delay());
     sq_setbool(v, _SC("auto_accept"),get_auto_accept_enabled());
     //only add to config file if needed
     //sq_setbool(v, _SC("hide_lobby"), false);//more useful once we get custom lobbies
@@ -730,6 +731,19 @@ extern "C" {
                     // created when battle.state hits Round_Fight.
                     sq_setfunc(v, _SC("gekko_watch_for_fight_solo"), [](HSQUIRRELVM v) -> SQInteger {
                         gekko_bridge::watch_for_fight_solo();
+                        return 0;
+                    });
+                    // gekko_set_delays(own, opponent's) — input delay in frames for
+                    // the next match, called before gekko_watch_for_fight_dual.
+                    sq_setfunc(v, _SC("gekko_set_delays"), [](HSQUIRRELVM v) -> SQInteger {
+                        SQInteger own, theirs;
+                        if (sq_gettop(v) != 3 ||
+                            SQ_FAILED(sq_getinteger(v, 2, &own)) ||
+                            SQ_FAILED(sq_getinteger(v, 3, &theirs))
+                        ) {
+                            return sq_throwerror(v, "Invalid arguments, expected: <own:int> <opponent:int>");
+                        }
+                        gekko_bridge::set_delays((int)own, (int)theirs);
                         return 0;
                     });
                     // gekko_watch_for_fight_dual(local_idx) — netplay over the

@@ -12,7 +12,7 @@ class SquirollPTR extends ::PTR {
     constructor (r, i, s, k) {
         get = @()r[i];
         set = function(v) {
-            r[i] = k;
+            r[i] = v;
             ::setting.save(s, k, v.tostring());
             return get();
         }

@@ -72,6 +72,7 @@ bool is_session_started(); // GekkoSessionStarted fired; tick() owns the frame
 // GekkoNet time sync: how far ahead of the remote this peer is. The game loop
 // stretches its frame period slightly while this is > 0.5, so the peer that is
 // ahead does not absorb every mispredict. 0 when there is no live session.
+void set_delays(int own, int theirs);   // input delay in frames, for the next match
 float frames_ahead();
 bool is_holding_transition(); // round-end: engine held until the remote reaches the latch
 void hold_poll();             // per-frame pump while holding (render-only frames)

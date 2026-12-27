@@ -94,11 +94,12 @@ CONFIG_INT(NETWORK, PEER_PORT, "peer_port", 10800);
 // keyboard/controller). Two instances on one machine should use
 // different IDs so they don't both grab the same controller.
 CONFIG_INT(NETWORK, DEVICE_ID, "device_id", 0);
-// Gate Gekko rollback. Default off so the two-client auto-connect path
-// runs pure squiroll delay-based netcode (proven, character-accurate).
-// Flip on (config.ini [network] gekko_enabled=true OR env var
-// SQUIROLL_GEKKO_ENABLED=1) to layer Gekko on top.
-CONFIG_BOL(NETWORK, GEKKO_ENABLED, "gekko_enabled", false);
+// Rollback netcode in online fights. The match uses the game's delay netcode
+// unless both players have this on. SQUIROLL_GEKKO_ENABLED overrides it.
+CONFIG_BOL(NETWORK, GEKKO_ENABLED, "gekko_enabled", true);
+// Frames between pressing a button and the game using it in a rollback fight,
+// 0-9. Each player sets their own.
+CONFIG_INT(NETWORK, INPUT_DELAY, "input_delay", 0);
 CONFIG_BOL(NETWORK, AUTO_ACCEPT, "auto_accept",false);
 
 #define PERF_SECTION_NAME "performance"
@@ -149,6 +150,7 @@ static inline constexpr const char
         CONFIG_DEFAULT(NETWORK, PEER_PORT),
         CONFIG_DEFAULT(NETWORK, DEVICE_ID),
         CONFIG_DEFAULT(NETWORK, GEKKO_ENABLED),
+        CONFIG_DEFAULT(NETWORK, INPUT_DELAY),
         CONFIG_DEFAULT(NETWORK, AUTO_ACCEPT),
 
         CONFIG_DEFAULT(PERF, CACHE_RSA),
@@ -193,7 +195,12 @@ static inline bool create_dummy_file(const char* path) {
 
 void set_config_string(const char* section, const char* key, const char* value) {
     WritePrivateProfileStringA(section, key, value, CONFIG_FILE_PATH);
-    config_cache.erase({section, key});
+    // The cache is keyed by address, and a call from a script brings its own copy
+    // of the names, so look for the text.
+    for (auto it = config_cache.begin(); it != config_cache.end();) {
+        if (!strcmp(it->first.first, section) && !strcmp(it->first.second, key)) it = config_cache.erase(it);
+        else ++it;
+    }
 }
 
 enum ConfigTruncType {
@@ -543,6 +550,14 @@ bool get_gekko_enabled() {
     }
     if (env_cached == 1) return env_val;
     return GET_BOOL_CONFIG(NETWORK, GEKKO_ENABLED);
+}
+
+static char NETWORK_INPUT_DELAY_BUFFER[16]{ '\0' };
+int32_t get_input_delay() {
+    char env[8];
+    const DWORD n = GetEnvironmentVariableA("SQUIROLL_LOCAL_DELAY", env, sizeof(env));
+    int32_t d = n > 0 && n < sizeof(env) ? atoi(env) : GET_INT_CONFIG(NETWORK, INPUT_DELAY);
+    return d < 0 ? 0 : d > 9 ? 9 : d;
 }
 
 static char NETWORK_DEVICE_ID_BUFFER[16]{ '\0' };

@@ -1,6 +1,6 @@
 // Both players must run the same rollback build or the match uses delay netcode.
 // Bump together with TUNNEL_VERSION in net_tunnel.cpp.
-ROLLBACK_PROTOCOL <- 1;
+ROLLBACK_PROTOCOL <- 2;
 
 class Server extends ::manbow.NetworkServer {
     Reply = {
@@ -15,6 +15,7 @@ class Server extends ::manbow.NetworkServer {
             color = ::network.color_num[0]
             // [#44] the negotiated result — client arms delay/rollback to match.
             use_rollback = ::network.use_rollback
+            input_delay = ::setting.network.input_delay
         }
         
         No = @(){message = "no"}
@@ -46,6 +47,7 @@ class Server extends ::manbow.NetworkServer {
                     // and cannot talk to this one, so they get delay too.
                     rollback_wanted = ("rollback_wanted" in request) && request.rollback_wanted
                         && ("rollback_protocol" in request) && request.rollback_protocol == ::netplay.ROLLBACK_PROTOCOL
+                    input_delay = "input_delay" in request ? request.input_delay : 0
                 };
                 ::print("[#44] host got connection request: req_has_rollback_wanted=" + ("rollback_wanted" in request) + " val=" + ::network.request.rollback_wanted + "\n");
                 reply.name = ::config.network.player_name;
@@ -149,6 +151,7 @@ class Server extends ::manbow.NetworkServer {
         ::print("[#44] AcceptMatch: my_want=" + ::setting.network.gekko_enabled
                 + " client_want=" + ::network.request.rollback_wanted
                 + " -> use_rollback=" + ::network.use_rollback + "\n");
+        ::network.peer_delay = ::network.request.input_delay;
         ::network.request = null;
         ::sound.PlaySE(120);
         local packet = Reply.Yes();
@@ -166,6 +169,7 @@ class Server extends ::manbow.NetworkServer {
             // lockstep (the while(SyncInput()) gate in loop.nut).
             // [#44] arm on the negotiated result, not the raw config flag.
             if (::network.use_rollback) {
+                ::setting.network.gekko_set_delays(::setting.network.input_delay, ::network.peer_delay);
                 ::setting.network.gekko_watch_for_fight_dual(0);
             }
             ::menu.network.Suspend();
@@ -196,6 +200,7 @@ class Client extends ::manbow.NetworkClient {
             // now; #45's per-match menu pick overrides it. The host ANDs it.
             rollback_wanted = ::setting.network.gekko_enabled
             rollback_protocol = ::netplay.ROLLBACK_PROTOCOL
+            input_delay = ::setting.network.input_delay
         }
         Afk = @(){message = "afk"}
         Cancel = @(){message = "nvm"}
@@ -332,6 +337,7 @@ class Client extends ::manbow.NetworkClient {
         ::network.hide_host_ip = reply.hide_ip;
         ::network.use_lobby = reply.use_lobby;
         // [#44] the host's negotiated result — arm delay/rollback to match.
+        ::network.peer_delay = "input_delay" in reply ? reply.input_delay : 0;
         ::network.use_rollback = ("use_rollback" in reply) ? reply.use_rollback : false;
         ::print("[#44] MatchAccepted: reply.use_rollback=" + ("use_rollback" in reply ? reply.use_rollback : "ABSENT") + " -> use_rollback=" + ::network.use_rollback + "\n");
         ::network.rand_seed = reply.rand_seed;
@@ -360,6 +366,7 @@ class Client extends ::manbow.NetworkClient {
             // ROLLBACK (real-flow arm, client = slot 1): arm the gekko watch on
             // the negotiated result. See the host-side note in AcceptMatch.
             if (::network.use_rollback) {
+                ::setting.network.gekko_set_delays(::setting.network.input_delay, ::network.peer_delay);
                 ::setting.network.gekko_watch_for_fight_dual(1);
             }
             ::menu.network.Suspend();
