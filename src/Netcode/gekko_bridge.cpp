@@ -1742,7 +1742,7 @@ uint32_t save_state_to_buf(void* buf, uint32_t cap, uint32_t* out_checksum,
         // battle_pools' known section layout decodes it to pool/slot/field.
         // This is the value-based serialized copy, so offsets are comparable
         // cross-process. Only the forward save (rb=0) to avoid re-sim noise.
-        if (frame <= 2 && g_trace_rb == 0) {
+        if (frame <= 2 && g_trace_rb == 0 && snapshot_ring::diag_on()) {
             static int sdump[3] = {0,0,0};
             if (sdump[frame] == 0) {
                 sdump[frame] = 1;
@@ -5360,7 +5360,7 @@ bool tick() {
                     // Set to the frame run_solo.sh reports the DESYNC at.
                     static const int DUMP_LO = 2, DUMP_HI = 9;
                     int fr = e->data.save.frame;
-                    if (fr >= DUMP_LO && fr <= DUMP_HI) {
+                    if (fr >= DUMP_LO && fr <= DUMP_HI && snapshot_ring::diag_on()) {
                         static int dump_cnt[DUMP_HI - DUMP_LO + 1] = {0};
                         int* dc = &dump_cnt[fr - DUMP_LO];
                         if (*dc < 10) {

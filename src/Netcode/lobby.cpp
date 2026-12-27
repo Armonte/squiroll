@@ -409,6 +409,39 @@ SOCKET WSAAPI inherit_punch_socket(int af, int type, int protocol, LPWSAPROTOCOL
     }
 }
 
+// SQUIROLL_TEST_PUNCH=<ipv4>:<port>: send that peer a punch packet every half
+// second for the first minute of the socket's life.
+static void test_punch(SOCKET s, const sockaddr* bound) {
+    static char target[32];
+    DWORD len = GetEnvironmentVariableA("SQUIROLL_TEST_PUNCH", target, sizeof(target));
+    char* colon = len && len < sizeof(target) ? strchr(target, ':') : nullptr;
+    if (!colon) return;
+    *colon = 0;
+    static sockaddr_storage to;
+    static int to_len;
+    const auto port = hton((uint16_t)atoi(colon + 1));
+    memset(&to, 0, sizeof(to));
+    if (bound->sa_family == AF_INET6) {
+        auto* a = (sockaddr_in6*)&to;
+        a->sin6_family = AF_INET6; a->sin6_port = port;
+        a->sin6_addr.s6_addr[10] = a->sin6_addr.s6_addr[11] = 0xFF;
+        inet_pton(AF_INET, target, &a->sin6_addr.s6_addr[12]);
+        to_len = sizeof(*a);
+    } else {
+        auto* a = (sockaddr_in*)&to;
+        a->sin_family = AF_INET; a->sin_port = port;
+        inet_pton(AF_INET, target, &a->sin_addr);
+        to_len = sizeof(*a);
+    }
+    HANDLE thread = CreateThread(nullptr, 0, [](LPVOID sock) -> DWORD {
+        for (int i = 0; i < 120; ++i, Sleep(500))
+            if (sendto((SOCKET)sock, (const char*)&PUNCH_PACKET, sizeof(PUNCH_PACKET), 0,
+                       (const sockaddr*)&to, to_len) == SOCKET_ERROR) break;
+        return 0;
+    }, (LPVOID)s, 0, nullptr);
+    if (thread) CloseHandle(thread);
+}
+
 int WSAAPI bind_inherited_socket(SOCKET s, const sockaddr* name, int namelen) {
     {
         std::lock_guard<SpinLock> lock(punch_lock);
@@ -434,8 +467,20 @@ int WSAAPI bind_inherited_socket(SOCKET s, const sockaddr* name, int namelen) {
     }
     port = ntoh(port);
     lobby_debug_printf("BNDB:%u (PUNCH: %s)\n", port, bool_str(s == punch_socket));
-    
+
+    // Tests between two PCs without the lobby: join from a fixed port, and open
+    // the way for the other side from here, as the lobby does for its games.
+    static const int test_bind = []{ char b[8]; return GetEnvironmentVariableA("SQUIROLL_TEST_BIND", b, sizeof(b)) ? atoi(b) : 0; }();
+    sockaddr_storage test_name;
+    if (test_bind && !port && (size_t)namelen <= sizeof(test_name)) {
+        memcpy(&test_name, name, namelen);
+        if (test_name.ss_family == AF_INET) ((sockaddr_in*)&test_name)->sin_port = hton((uint16_t)test_bind);
+        else                                ((sockaddr_in6*)&test_name)->sin6_port = hton((uint16_t)test_bind);
+        name = (const sockaddr*)&test_name;
+    }
+
     int ret = bind(s, name, namelen);
+    test_punch(s, name);
 
     if (ret) {
         lobby_debug_printf("UDP bindB fail (%u):%u\n", port, WSAGetLastError());
