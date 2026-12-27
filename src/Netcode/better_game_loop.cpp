@@ -202,6 +202,7 @@ void stdcall better_game_loop() {
         // Post-SessionStarted, tick() owns the frame loop (calls
         // advance_one_frame from gekko Advance events) and we skip the
         // vanilla run_update_list to avoid double-stepping the engine.
+        cpp_arena::run_posted_callbacks();
         if (gekko_bridge::is_session_started()) {
             // tick() IS the frame loop now — it steps the engine via
             // advance_one_frame() for every gekko Advance event (and

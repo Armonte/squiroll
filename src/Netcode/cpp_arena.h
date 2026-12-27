@@ -64,6 +64,10 @@ bool is_sim_thread();
 // the Ew::sTask layer/effect dispatch synchronous during the rollback window.
 bool is_armed();
 
+// Game thread, between frames: runs what other threads posted during a rollback
+// session. See post_hook.
+void run_posted_callbacks();
+
 // Bracket the forward-only render pass (render_one_frame) so its allocations go to
 // the arena's separate render region (with SQUIROLL_SYNC_WORKERS) — keeps the
 // render-effect connection-node leak out of the sim bump.

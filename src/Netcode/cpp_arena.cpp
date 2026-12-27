@@ -45,7 +45,7 @@ namespace actor2d_log { void watch_arm(uint32_t addr); }  // Dr0 write-watch (VE
 
 // Frame/rollback counters owned by gekko_bridge — used to tag connection-lifecycle
 // trace lines so a forward save can be diffed against its rollback re-sim.
-namespace gekko_bridge { extern int g_trace_frame; extern int g_trace_rb;     bool is_session_started();
+namespace gekko_bridge { extern int g_trace_frame; extern int g_trace_rb;     bool is_session_started(); bool is_active(); bool is_holding_transition();
 }
 
 namespace cpp_arena {
@@ -946,6 +946,51 @@ static void fastcall udp_reconnect_hook(void* self, void*) {
     g_h_udp_reconnect.unsafe_thiscall<void>(self);
 }
 
+// CALLBACKS FROM OTHER THREADS. th155's network, audio and file-watch threads
+// hand work to the game thread by connecting a one-shot slot to the simulation
+// ScriptAPI (Act::ScriptAPI::Post, 0x2F900), which runs it on its next frame.
+// Rollback rewinds that list, so while a session runs a posted slot could be
+// lost (a spectator's request never answered) or come back after it was freed.
+// They go to a list of our own instead, which lives on the real heap and is run
+// between frames.
+struct ScriptApiRef { void* pad[2]; void* api; };   // Post reads its target at +8
+static ScriptApiRef  g_posted{};
+static volatile LONG g_posted_pending = 0;
+static SafetyHookInline g_h_post{};
+
+static bool rollback_owns_loop() {
+    return gekko_bridge::is_active() || gekko_bridge::is_session_started()
+        || gekko_bridge::is_holding_transition();
+}
+
+static void* fastcall post_hook(void* self, void*, void* connection, void* slot, uint32_t unused) {
+    const DWORD tid = GetCurrentThreadId();
+    const bool redirect = g_posted.api && g_sim_tid != 0 && tid != g_sim_tid
+        && !thread_is_worker(tid)
+        && ((ScriptApiRef*)self)->api == *(void**)(0x49B01C_R)
+        && rollback_owns_loop();
+    if (!redirect) return g_h_post.unsafe_thiscall<void*>(self, connection, slot, unused);
+    void* result = g_h_post.unsafe_thiscall<void*>(&g_posted, connection, slot, unused);
+    InterlockedIncrement(&g_posted_pending);
+    return result;
+}
+
+static void create_posted_list() {
+    NetScope scope;
+    typedef void* cdecl op_new_t(size_t);
+    typedef void* thiscall signal_ctor_t(void*, int, int);
+    void* mem = ((op_new_t*)OPERATOR_NEW)(0x14);
+    if (mem) g_posted.api = ((signal_ctor_t*)(0x2FF80_R))(mem, 0, 0);
+    if (!g_posted.api) log_printf("[cpp_arena] !! no list for callbacks from other threads\n");
+}
+
+static void run_posted() {
+    if (!InterlockedExchange(&g_posted_pending, 0)) return;
+    NetScope scope;
+    typedef void thiscall run_one_frame_t(void*);
+    ((run_one_frame_t*)(0x2FAD0_R))(g_posted.api);
+}
+
 static bool caller_excluded(uint32_t abs_caller) {
     uint32_t rva = abs_caller - (uint32_t)base_address;
     for (const ExclRange& e : g_excl)
@@ -1197,7 +1242,7 @@ static void cdecl hook_free(void* block) {
         arena_free(block);
         return;
     }
-    if (block && g_fj_on && g_armed && g_sim_tid != 0 && GetCurrentThreadId() == g_sim_tid) {
+    if (block && g_fj_on && g_armed && g_net_scope == 0 && g_sim_tid != 0 && GetCurrentThreadId() == g_sim_tid) {
         // Armed sim thread, real-heap block: defer (see the journal note).
         fj_journal(block, (uint32_t)(uintptr_t)_ReturnAddress() - (uint32_t)base_address);
         return;
@@ -1486,6 +1531,8 @@ void install() {
     g_h_udp_start     = safetyhook::create_inline((void*)(0x1725D0_R), (void*)udp_start_hook);
     g_h_udp_connect   = safetyhook::create_inline((void*)(0x178590_R), (void*)udp_connect_hook);
     g_h_udp_reconnect = safetyhook::create_inline((void*)(0x1789B0_R), (void*)udp_reconnect_hook);
+    g_h_post          = safetyhook::create_inline((void*)(0x2F900_R), (void*)post_hook);
+    if (!g_h_post) log_printf("[cpp_arena] !! post hook failed: rollback can lose network callbacks\n");
     if (!g_h_udp_create || !g_h_udp_start || !g_h_udp_connect || !g_h_udp_reconnect)
         log_printf("[cpp_arena] !! network scope hooks failed: rollback would rewind the connection\n");
     g_h_malloc = safetyhook::create_inline((void*)MALLOC_FN,    (void*)hook_malloc);
@@ -1766,10 +1813,13 @@ void diag_alloc_counts(int frame, int rb) {
 // thread's operator new is routed into the arena.
 void set_sim_thread(uint32_t tid) {
     if (g_sim_tid == 0 && tid != 0) {
+        create_posted_list();    // not at install time: th155's runtime is not up yet
         g_sim_tid = (DWORD)tid;
         log_printf("[cpp_arena] sim thread = %u — arena now thread-gated\n", tid);
     }
 }
+
+void run_posted_callbacks() { run_posted(); }
 
 bool is_sim_thread() {
     return g_sim_tid != 0 && GetCurrentThreadId() == g_sim_tid;
