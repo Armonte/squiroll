@@ -2,6 +2,7 @@
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -134,7 +135,40 @@ static const uint8_t infinite_loop[] = {
     0xEB, 0xFE, //   JMP inf
 };
 
-void bootstrap_program(HANDLE process, HANDLE thread) {
+// The game can die before its first instruction, usually because a DLL it needs
+// is missing (a fresh Windows 11 has no DirectX June 2010 runtime). Say so.
+static void report_early_exit(HANDLE process) {
+    DWORD code = 0;
+    GetExitCodeProcess(process, &code);
+    char missing[256] = "";
+    static const char* const needed[] = { "d3dx9_43.dll", "d3dx11_43.dll" };
+    for (const char* dll : needed) {
+        if (HMODULE m = LoadLibraryExA(dll, NULL, LOAD_LIBRARY_AS_DATAFILE)) {
+            FreeLibrary(m);
+        } else {
+            strcat(missing, "  ");
+            strcat(missing, dll);
+            strcat(missing, "\n");
+        }
+    }
+    char text[768];
+    if (missing[0]) {
+        snprintf(text, sizeof(text),
+            "The game could not start because these files are missing:\n\n%s\n"
+            "Install Microsoft's \"DirectX End-User Runtimes (June 2010)\" and try again.", missing);
+    } else {
+        snprintf(text, sizeof(text), "The game closed while starting (code %08lX).", code);
+    }
+    fprintf(stderr, "%s\n", text);
+    if (GetEnvironmentVariableA("SQUIROLL_HIDDEN", NULL, 0)) return;   // test runs show no windows
+    typedef int WINAPI MessageBoxA_t(HWND, LPCSTR, LPCSTR, UINT);
+    HMODULE user32 = LoadLibraryA("user32.dll");
+    auto* message_box = user32 ? (MessageBoxA_t*)GetProcAddress(user32, "MessageBoxA") : NULL;
+    if (message_box) message_box(NULL, text, "squiroll", MB_OK | MB_ICONERROR);
+}
+
+// False when the game exited before reaching its entry point.
+bool bootstrap_program(HANDLE process, HANDLE thread) {
     CONTEXT context = {};
     context.ContextFlags = CONTEXT_INTEGER | CONTEXT_SEGMENTS;
     GetThreadContext(thread, &context);
@@ -165,7 +199,10 @@ void bootstrap_program(HANDLE process, HANDLE thread) {
 
     do {
         ResumeThread(thread);
-        Sleep(10);
+        if (WaitForSingleObject(process, 10) == WAIT_OBJECT_0) {
+            report_early_exit(process);
+            return false;
+        }
         SuspendThread(thread);
         context.ContextFlags = CONTEXT_CONTROL;
         GetThreadContext(thread, &context);
@@ -174,6 +211,7 @@ void bootstrap_program(HANDLE process, HANDLE thread) {
     WriteProcessMemory(process, (LPVOID)addr, old_bytes, sizeof(old_bytes), NULL);
     VirtualProtectEx(process, (LPVOID)addr, sizeof(old_bytes), protection, &protection);
     FlushInstructionCache(process, (LPCVOID)addr, sizeof(old_bytes));
+    return true;
 }
 
 #define EXE_INVOKE_STR "th155.exe"
@@ -206,8 +244,11 @@ bool execute_program_inject(InitFuncData* init_data, bool wait_for_exit) {
     if (CreateProcessA(EXE_INVOKE_STR, COMMAND_LINE_INVOKE, NULL, NULL, TRUE, flags, NULL, NULL,
                        have_attr ? (LPSTARTUPINFOA)&six : &si, &pi)) {
         
-        bootstrap_program(pi.hProcess, pi.hThread);
-        
+        if (!bootstrap_program(pi.hProcess, pi.hThread)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return false;
+        }
         InjectReturnCode inject_result = inject(pi.hProcess, L"Netcode.dll", "netcode_init", init_data);
         if (inject_result == INJECT_SUCCESS) {
             ResumeThread(pi.hThread);
