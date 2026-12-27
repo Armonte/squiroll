@@ -4765,6 +4765,29 @@ void shutdown() {
 }
 
 bool is_active()         { return g_active; }
+// The recorder already holds predicted inputs; whatever reads it on behalf of a
+// spectator must not see those. No frame older than the prediction window can
+// still change. A recorder that was stopped is final.
+void hide_unconfirmed_inputs(bool hide) {
+    static size_t written[4];
+    static ManbowInputRecorder* hidden = nullptr;
+    auto* rec = g_active_input_session ? g_active_input_session->input_recorder.get() : nullptr;
+    if (hide) {
+        hidden = (g_session_started && rec && rec->devices.size() <= 4) ? rec : nullptr;
+        for (size_t i = 0; hidden && i < hidden->devices.size(); ++i) {
+            auto* d = hidden->devices[i].get();
+            if (!d) continue;
+            written[i] = d->input_write_idx;
+            if (!d->__bool_8)
+                d->input_write_idx -= (std::min)(d->input_write_idx, (size_t)PREDICTION_WINDOW + 1);
+        }
+    } else if (hidden) {
+        for (size_t i = 0; i < hidden->devices.size(); ++i)
+            if (auto* d = hidden->devices[i].get()) d->input_write_idx = written[i];
+        hidden = nullptr;
+    }
+}
+
 bool is_session_started(){ return g_session_started; }
 bool is_holding_transition() { return g_hold_transition; }
 // ARM-HANDSHAKE HOLD FEED (dual). While we are armed but the session has not

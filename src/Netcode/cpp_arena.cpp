@@ -45,7 +45,7 @@ namespace actor2d_log { void watch_arm(uint32_t addr); }  // Dr0 write-watch (VE
 
 // Frame/rollback counters owned by gekko_bridge — used to tag connection-lifecycle
 // trace lines so a forward save can be diffed against its rollback re-sim.
-namespace gekko_bridge { extern int g_trace_frame; extern int g_trace_rb;     bool is_session_started(); bool is_active(); bool is_holding_transition();
+namespace gekko_bridge { extern int g_trace_frame; extern int g_trace_rb;     bool is_session_started(); bool is_active(); bool is_holding_transition(); void hide_unconfirmed_inputs(bool hide);
 }
 
 namespace cpp_arena {
@@ -963,9 +963,105 @@ static bool rollback_owns_loop() {
         || gekko_bridge::is_holding_transition();
 }
 
+// PACKET HANDLERS. The network thread also handles the game's data packets (types
+// 18 and 19) itself, using the input session, the recorder and the streaming
+// session: all rollback memory. A restore in the middle rewound a reference count
+// it had just raised and the session was destroyed while in use. During a
+// session these packets wait here for the game thread.
+constexpr size_t PACKET_SLOTS = 64;
+constexpr size_t PACKET_BYTES = 1500;
+enum PacketHandler : uint8_t { SERVER_19, CLIENT_19, CLIENT_18 };
+struct HeldPacket {
+    void*         node;
+    uint32_t      child;
+    uint16_t      size;
+    PacketHandler handler;
+    uint8_t       data[PACKET_BYTES];
+};
+static HeldPacket       g_held[PACKET_SLOTS];     // guarded by g_held_lock
+static size_t           g_held_head = 0, g_held_count = 0;
+static SRWLOCK          g_held_lock = SRWLOCK_INIT;
+static uint32_t         g_held_dropped = 0;
+static bool             g_handling_packets = false;   // game thread only
+static SafetyHookInline g_h_server19{}, g_h_client19{}, g_h_client18{}, g_h_node_dtor{};
+
+static bool hold_packet(PacketHandler handler, void* node, uint32_t child, const void* data, int size) {
+    if (g_sim_tid == 0 || GetCurrentThreadId() == g_sim_tid) return false;
+    AcquireSRWLockExclusive(&g_held_lock);
+    // Once some are waiting the rest must wait too, or they would overtake them.
+    const bool hold = rollback_owns_loop() || g_held_count != 0;
+    if (hold) {
+        // A lost packet is nothing new to these handlers: everything that has
+        // to arrive is sent again.
+        if (g_held_count == PACKET_SLOTS || size <= 0 || (size_t)size > PACKET_BYTES) {
+            if ((g_held_dropped++ % 100) == 0)
+                log_printf("[cpp_arena] game packet dropped (size %d, %zu waiting, %u so far)\n",
+                           size, g_held_count, g_held_dropped);
+        } else {
+            HeldPacket& p = g_held[(g_held_head + g_held_count++) % PACKET_SLOTS];
+            p.node = node; p.child = child; p.size = (uint16_t)size; p.handler = handler;
+            memcpy(p.data, data, (size_t)size);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_held_lock);
+    return hold;
+}
+
+static void fastcall server19_hook(void* self, void*, uint32_t child, uint8_t* data, int size) {
+    if (!hold_packet(SERVER_19, self, child, data, size))
+        g_h_server19.unsafe_thiscall<void>(self, child, data, size);
+}
+static void fastcall client19_hook(void* self, void*, uint32_t child, uint8_t* data, int size) {
+    if (!hold_packet(CLIENT_19, self, child, data, size))
+        g_h_client19.unsafe_thiscall<void>(self, child, data, size);
+}
+static void fastcall client18_hook(void* self, void*, uint8_t* data, int size) {
+    if (!hold_packet(CLIENT_18, self, 0, data, size))
+        g_h_client18.unsafe_thiscall<void>(self, data, size);
+}
+// ~NetworkNode: nothing may be handled for it any more.
+static void fastcall node_dtor_hook(void* self, void*) {
+    AcquireSRWLockExclusive(&g_held_lock);
+    for (size_t i = 0; i < g_held_count; ++i) {
+        HeldPacket& p = g_held[(g_held_head + i) % PACKET_SLOTS];
+        if (p.node == self) p.node = nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_held_lock);
+    g_h_node_dtor.unsafe_thiscall<void>(self);
+}
+
+static void handle_held_packets() {
+    static HeldPacket p;
+    AcquireSRWLockShared(&g_held_lock);
+    size_t left = g_held_count;
+    ReleaseSRWLockShared(&g_held_lock);
+    if (!left) return;
+
+    NetScope scope;
+    g_handling_packets = true;
+    // Spectators read the recorder through these handlers. Show them only what
+    // rollback can no longer change.
+    gekko_bridge::hide_unconfirmed_inputs(true);
+    while (left--) {
+        AcquireSRWLockExclusive(&g_held_lock);
+        p = g_held[g_held_head];
+        g_held_head = (g_held_head + 1) % PACKET_SLOTS;
+        --g_held_count;
+        ReleaseSRWLockExclusive(&g_held_lock);
+        if (!p.node) continue;
+        switch (p.handler) {
+        case SERVER_19: g_h_server19.unsafe_thiscall<void>(p.node, p.child, p.data, (int)p.size); break;
+        case CLIENT_19: g_h_client19.unsafe_thiscall<void>(p.node, p.child, p.data, (int)p.size); break;
+        case CLIENT_18: g_h_client18.unsafe_thiscall<void>(p.node, p.data, (int)p.size); break;
+        }
+    }
+    gekko_bridge::hide_unconfirmed_inputs(false);
+    g_handling_packets = false;
+}
+
 static void* fastcall post_hook(void* self, void*, void* connection, void* slot, uint32_t unused) {
     const DWORD tid = GetCurrentThreadId();
-    const bool redirect = g_posted.api && g_sim_tid != 0 && tid != g_sim_tid
+    const bool redirect = g_posted.api && g_sim_tid != 0 && (tid != g_sim_tid || g_handling_packets)
         && !thread_is_worker(tid)
         && ((ScriptApiRef*)self)->api == *(void**)(0x49B01C_R)
         && rollback_owns_loop();
@@ -985,6 +1081,7 @@ static void create_posted_list() {
 }
 
 static void run_posted() {
+    handle_held_packets();
     if (!InterlockedExchange(&g_posted_pending, 0)) return;
     NetScope scope;
     typedef void thiscall run_one_frame_t(void*);
@@ -1532,6 +1629,12 @@ void install() {
     g_h_udp_connect   = safetyhook::create_inline((void*)(0x178590_R), (void*)udp_connect_hook);
     g_h_udp_reconnect = safetyhook::create_inline((void*)(0x1789B0_R), (void*)udp_reconnect_hook);
     g_h_post          = safetyhook::create_inline((void*)(0x2F900_R), (void*)post_hook);
+    g_h_server19      = safetyhook::create_inline((void*)(0xD60B0_R), (void*)server19_hook);
+    g_h_client19      = safetyhook::create_inline((void*)(0xDFD10_R), (void*)client19_hook);
+    g_h_client18      = safetyhook::create_inline((void*)(0xDFDF0_R), (void*)client18_hook);
+    g_h_node_dtor     = safetyhook::create_inline((void*)(0xDAF70_R), (void*)node_dtor_hook);
+    if (!g_h_server19 || !g_h_client19 || !g_h_client18 || !g_h_node_dtor)
+        log_printf("[cpp_arena] !! packet hooks failed: the network thread can touch rollback memory\n");
     if (!g_h_post) log_printf("[cpp_arena] !! post hook failed: rollback can lose network callbacks\n");
     if (!g_h_udp_create || !g_h_udp_start || !g_h_udp_connect || !g_h_udp_reconnect)
         log_printf("[cpp_arena] !! network scope hooks failed: rollback would rewind the connection\n");
