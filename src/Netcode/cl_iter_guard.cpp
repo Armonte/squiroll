@@ -67,17 +67,8 @@ namespace cl_iter_guard {
 #define SOUND_STREAM_WRITE_CHUNK_SLOT (0x16C060_R)
 // remove_id_from_buffer_threadsafe (0xECF40): WaitForSingleObject(mutex@this+12,
 // INFINITE) -> scan/remove a 32-bit id from the manager's buffer -> ReleaseMutex.
-// Called from the effect-particle destructor during Ew_sTask::StepLayers32. Under
-// deep rollback, the re-sim can destroy a particle whose group/manager DIVERGED
-// (StepLayers32's IDA note: the group's +0x308 ref to a destroyed prim is not
-// cleared -> stale group ref), so `this` points at a stale/contended manager and
-// the INFINITE wait never returns -> the rare distance=10 hang (sim thread parked
-// here, g_rollback_cs free). Guard: during re-sim only, probe the mutex with a
-// short timeout; if it can't be taken (the divergent case), SKIP the removal
-// rather than block forever. Win32 mutexes are recursive, so on success we own it
-// and the original's own acquire returns immediately -> zero behaviour change in
-// the normal (free-mutex) case; a genuine stuck mutex becomes a skipped op (at
-// worst a detectable desync) instead of a 20s freeze.
+// Called from the effect destructors during Ew_sTask::StepLayers32, where a
+// re-sim can hold on to a group that is already destroyed. See g_group_mutex.
 #define REMOVE_ID_FROM_BUFFER (0xECF40_R)
 // update_effect_state (0x10B810, sole caller Ew_tEftElect vtable[2] worker job,
 // dispatched via Ew_sTask::DispatchWorkerTask under SYNC_WORKERS): reads the
@@ -289,6 +280,14 @@ static std::atomic<uint64_t> g_walk_total{0};
 static std::atomic<uint64_t> g_callfn_skips{0};
 static std::atomic<uint64_t> g_sndslot_skips{0};
 static std::atomic<uint64_t> g_removeid_skips{0};
+// EFFECT GROUP MUTEX. Vanilla creates a Win32 mutex in every Ew::cEftGroup and
+// closes it in the destructor. Rollback cannot undo either: a restored group came
+// back with a closed handle, Windows had given that value to something else, and
+// the game then waited on it forever or closed it. The groups only need to keep
+// the effect workers apart, so they all share one mutex that is never closed.
+static HANDLE g_group_mutex = nullptr;
+static HANDLE WINAPI group_create_mutex(LPSECURITY_ATTRIBUTES, BOOL, LPCSTR) { return g_group_mutex; }
+static BOOL   WINAPI group_close_mutex(HANDLE) { return TRUE; }
 
 static inline bool is_arena_base(uintptr_t v) {
     if (!v) return false;
@@ -448,27 +447,15 @@ static naked void sins_hook_entry() {
 
 // __thiscall(this, target_id) -> BOOL. See REMOVE_ID_FROM_BUFFER above.
 static int thiscall removeid_hook(int self, int target_id) {
-    if (gekko_bridge::g_trace_rb && self >= 0x10000) {
-        HANDLE h = *(HANDLE*)(uintptr_t)(self + 12);
-        if (h) {
-            // Probe with a short timeout (free mutex -> returns instantly, so no
-            // behaviour change; a stuck/stale-manager mutex times out -> skip).
-            DWORD r = WaitForSingleObject(h, 30);
-            if (r == WAIT_TIMEOUT) {
-                uint64_t n = g_removeid_skips.fetch_add(1, std::memory_order_relaxed) + 1;
-                if ((n & 0x3F) == 1)
-                    log_printf("[removeid] re-sim skip: mutex %p stuck (stale "
-                               "effect manager) this=%08X (#%llu)\n",
-                               h, (uint32_t)self, (unsigned long long)n);
-                return 0;   // skip the buffer removal rather than block forever
-            }
-            // We now own the (recursive) mutex; the original re-acquires it
-            // without blocking, does the removal, releases once. Release our
-            // extra hold afterward so the net count is unchanged.
-            int ret = g_h_removeid.unsafe_thiscall<int>(self, target_id);
-            ReleaseMutex(h);
-            return ret;
-        }
+    // Every live group carries the shared mutex, so anything else is a group that
+    // is gone. Vanilla would wait forever on whatever its memory holds now.
+    if (self < 0x10000 || *(HANDLE*)(self + 0xC) != g_group_mutex) {
+        uint64_t n = g_removeid_skips.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & 0x3F) == 1)
+            log_printf("[removeid] skip: effect group %08X is gone f=%d rb=%d (#%llu)\n",
+                       (uint32_t)self, gekko_bridge::g_trace_frame, gekko_bridge::g_trace_rb,
+                       (unsigned long long)n);
+        return 0;
     }
     return g_h_removeid.unsafe_thiscall<int>(self, target_id);
 }
@@ -496,6 +483,9 @@ void install() {
                                            (void*)callfn_hook);
     g_h_sndslot = safetyhook::create_inline((void*)SOUND_STREAM_WRITE_CHUNK_SLOT,
                                             (void*)sndslot_hook);
+    g_group_mutex = CreateMutexA(nullptr, FALSE, nullptr);
+    hotpatch_icall(0xEC923_R, group_create_mutex);   // cEftGroup constructor
+    hotpatch_icall(0xECE9A_R, group_close_mutex);    // cEftGroup destructor
     g_h_removeid = safetyhook::create_inline((void*)REMOVE_ID_FROM_BUFFER,
                                              (void*)removeid_hook);
     g_h_updeff = safetyhook::create_inline((void*)UPDATE_EFFECT_STATE,
