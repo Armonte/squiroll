@@ -50,6 +50,7 @@ namespace gekko_bridge { extern int g_trace_frame; extern int g_trace_rb;     bo
 
 namespace cpp_arena {
 namespace {
+static void forget_fades_from(int frame);
 
 // 128 MB. Holds th155's live C++ heap; the per-frame snapshot copies only
 // [base, base+bump). Overflow falls back to the real allocator gracefully.
@@ -457,6 +458,8 @@ static void thiscall runone_hook(int self) {
         g_rbcs_owner_label = gl_api ? "gameloop-runone" : "bg-runone";
     }
     if (front_api) render_arena::enter();   // front-render allocs -> non-snapshotted
+    if (sim_api && on_sim_thread && gekko_bridge::is_active())
+        forget_fades_from(gekko_bridge::g_trace_frame);
     g_h_runone.unsafe_thiscall<int>(self);
     if (front_api) render_arena::leave();
     if (gl_api) snapshot_ring::gl_capture();
@@ -924,6 +927,21 @@ static const ExclRange g_excl[] = {
 static thread_local int g_net_scope = 0;
 struct NetScope { NetScope() { ++g_net_scope; } ~NetScope() { --g_net_scope; } };
 
+// LIST SCOPE. The simulation's callback list is copied whenever a slot is added
+// while it runs. Rollback restores the pointer to the copy, so the copy must be
+// in the arena whichever thread adds the slot, and also inside a network scope.
+// On the real heap the restored pointer named a freed block (__purecall at
+// 0x2FD11).
+static thread_local int g_list_scope = 0;
+struct ListScope { ListScope() { ++g_list_scope; } ~ListScope() { --g_list_scope; } };
+
+// A signal's lock (operator new(24) in its constructor, 0x30083) belongs to the
+// threads and not to the simulation. In the arena, a snapshot taken while a
+// worker held it brought it back locked with nobody left to unlock it.
+static bool is_boot_signal_lock(uint32_t caller, size_t size) {
+    return g_sim_tid == 0 && size == 24 && caller - (uint32_t)base_address == 0x30088u;
+}
+
 static SafetyHookInline g_h_udp_create{};      // 0x174530 make_shared<TF4::UDP>
 static SafetyHookInline g_h_udp_start{};       // 0x1725D0 vtable +0  (children, port, name)
 static SafetyHookInline g_h_udp_connect{};     // 0x178590 vtable +8  (host, port, data, size)
@@ -957,6 +975,7 @@ struct ScriptApiRef { void* pad[2]; void* api; };   // Post reads its target at 
 static ScriptApiRef  g_posted{};
 static volatile LONG g_posted_pending = 0;
 static SafetyHookInline g_h_post{};
+
 
 static bool rollback_owns_loop() {
     return gekko_bridge::is_active() || gekko_bridge::is_session_started()
@@ -1030,6 +1049,62 @@ static void fastcall node_dtor_hook(void* self, void*) {
     g_h_node_dtor.unsafe_thiscall<void>(self);
 }
 
+// MUSIC FADE. StreamingSoundPlayer.FadeBackground (0x75CC0) posts a task to the
+// game-loop thread's ScriptAPI, which runs and releases it on its own time. The
+// script calls it when a match ends, still under rollback: rewound and called
+// again, both threads released the same slot (null vtable at 0x1B135), or the
+// caller waited for ever on that list's lock. The fade waits until rollback has
+// stopped, a few frames later. Simulation thread only.
+//
+// The script drops the player right after the call, so a held fade owns a
+// reference to it. The count is in rollback memory (TF4's pool B): going back to
+// before the call takes the reference back by itself.
+struct PlayerRefs {                        // std::_Ref_count_base
+    struct { void (thiscall* destroy)(void*); void (thiscall* delete_this)(void*); }* vtable;
+    volatile LONG uses, weaks;
+};
+static PlayerRefs* player_refs(void* player) { return *(PlayerRefs**)((uint8_t*)player + 0x20); }
+static void release_player(PlayerRefs* refs) {
+    if (InterlockedDecrement(&refs->uses) != 0) return;
+    refs->vtable->destroy(refs);
+    if (InterlockedDecrement(&refs->weaks) == 0) refs->vtable->delete_this(refs);
+}
+struct HeldFade { void* player; uint32_t ms; float volume; int frame; };
+static HeldFade         g_fades[8];
+static int              g_fade_count = 0;
+static SafetyHookInline g_h_fade{};
+
+static void fastcall fade_hook(void* self, void*, uint32_t ms, float volume) {
+    if (GetCurrentThreadId() != g_sim_tid || !rollback_owns_loop()) {
+        g_h_fade.unsafe_thiscall<void>(self, ms, volume);
+        return;
+    }
+    if (g_fade_count == (int)(sizeof(g_fades) / sizeof(*g_fades))) {
+        log_printf("[cpp_arena] music fade dropped: %d already waiting\n", g_fade_count);
+        return;
+    }
+    PlayerRefs* refs = player_refs(self);
+    if (!refs || refs->uses <= 0) return;
+    if ((uintptr_t)refs < 0x24000000u || (uintptr_t)refs >= 0x46000000u)
+        log_printf("[cpp_arena] !! music player %p is outside rollback memory\n", self);
+    InterlockedIncrement(&refs->uses);
+    g_fades[g_fade_count++] = { self, ms, volume, gekko_bridge::g_trace_frame };
+}
+// Frame `frame` is about to be simulated (again): forget what it asked for before.
+static void forget_fades_from(int frame) {
+    while (g_fade_count && g_fades[g_fade_count - 1].frame >= frame) --g_fade_count;
+}
+static void run_held_fades() {
+    if (!g_fade_count || rollback_owns_loop()) return;
+    for (int i = 0; i < g_fade_count; ++i) {
+        PlayerRefs* refs = player_refs(g_fades[i].player);
+        g_h_fade.unsafe_thiscall<void>(g_fades[i].player, g_fades[i].ms, g_fades[i].volume);
+        release_player(refs);
+    }
+    log_printf("[cpp_arena] %d music fade(s) run after rollback stopped\n", g_fade_count);
+    g_fade_count = 0;
+}
+
 static void handle_held_packets() {
     static HeldPacket p;
     AcquireSRWLockShared(&g_held_lock);
@@ -1065,7 +1140,12 @@ static void* fastcall post_hook(void* self, void*, void* connection, void* slot,
         && !thread_is_worker(tid)
         && ((ScriptApiRef*)self)->api == *(void**)(0x49B01C_R)
         && rollback_owns_loop();
-    if (!redirect) return g_h_post.unsafe_thiscall<void*>(self, connection, slot, unused);
+    if (!redirect) {
+        const bool sim_list = g_sim_tid != 0 && ((ScriptApiRef*)self)->api == *(void**)(0x49B01C_R);
+        if (!sim_list) return g_h_post.unsafe_thiscall<void*>(self, connection, slot, unused);
+        ListScope scope;
+        return g_h_post.unsafe_thiscall<void*>(self, connection, slot, unused);
+    }
     void* result = g_h_post.unsafe_thiscall<void*>(&g_posted, connection, slot, unused);
     InterlockedIncrement(&g_posted_pending);
     return result;
@@ -1080,19 +1160,27 @@ static void create_posted_list() {
     if (!g_posted.api) log_printf("[cpp_arena] !! no list for callbacks from other threads\n");
 }
 
+// Said once per match if a part of the list is on the wrong side of the rollback.
+static void check_sim_list() {
+    static bool checked = false;
+    if (!rollback_owns_loop()) { checked = false; return; }
+    if (checked) return;
+    checked = true;
+    void** sim = *(void***)(0x49B01C_R);
+    if (!sim) return;
+    if (!in_arena(sim) || !in_arena(sim[0]) || !in_arena(sim[1]) || in_arena(sim[3]))
+        log_printf("[cpp_arena] !! the simulation's callback list is split: list %p state %p refs %p lock %p\n",
+                   sim, sim[0], sim[1], sim[3]);
+}
+
 static void run_posted() {
+    check_sim_list();
+    run_held_fades();
     handle_held_packets();
     if (!InterlockedExchange(&g_posted_pending, 0)) return;
     NetScope scope;
     typedef void thiscall run_one_frame_t(void*);
-    // The simulation's own slot list must stay in the arena; on the real heap a
-    // rollback restores a pointer to a block that was freed.
-    void** sim = *(void***)(0x49B01C_R);
-    const bool was_inside = sim && in_arena(sim[1]);
     ((run_one_frame_t*)(0x2FAD0_R))(g_posted.api);
-    if (was_inside && !in_arena(sim[1]))
-        log_printf("[cpp_arena] !! a posted callback moved the simulation's slot list to the real heap (%p) f=%d\n",
-                   sim[1], gekko_bridge::g_trace_frame);
 }
 
 static bool caller_excluded(uint32_t abs_caller) {
@@ -1126,7 +1214,7 @@ static void* cdecl hook_op_new(size_t size) {
         void* p = render_arena::alloc(size);
         if (p) return p;   // OOM -> fall through to the normal path
     }
-    if (g_armed && g_meta && g_net_scope == 0) {
+    if (g_armed && g_meta && (g_net_scope == 0 || g_list_scope != 0)) {
         uint32_t caller = (uint32_t)(uintptr_t)_ReturnAddress();
         g_opnew_caller = caller;
         // DIAGNOSTIC: tally the residual render/signal allocators (Phase 1).
@@ -1194,8 +1282,8 @@ static void* cdecl hook_op_new(size_t size) {
         // covers boot. Once sim_tid is set the gate narrows to
         // sim + workers + non-excluded — same as before.
         bool pre_gate = (g_sim_tid == 0);
-        bool admitted = sim || worker || pre_gate;
-        if (admitted && !thread_excluded(tid) && !caller_excluded(caller)) {
+        bool admitted = (sim || worker || pre_gate || g_list_scope != 0) && !is_boot_signal_lock(caller, size);
+        if (admitted && (g_list_scope != 0 || !thread_excluded(tid)) && !caller_excluded(caller)) {
             void* p = arena_alloc(size, is_render_caller(caller) || g_render_depth > 0
                                         || (g_sync_workers && g_render_pass));
             if (p) return p;
@@ -1642,6 +1730,8 @@ void install() {
     g_h_node_dtor     = safetyhook::create_inline((void*)(0xDAF70_R), (void*)node_dtor_hook);
     if (!g_h_server19 || !g_h_client19 || !g_h_client18 || !g_h_node_dtor)
         log_printf("[cpp_arena] !! packet hooks failed: the network thread can touch rollback memory\n");
+    g_h_fade          = safetyhook::create_inline((void*)(0x75CC0_R), (void*)fade_hook);
+    if (!g_h_fade) log_printf("[cpp_arena] !! music fade hook failed: a match end can crash\n");
     if (!g_h_post) log_printf("[cpp_arena] !! post hook failed: rollback can lose network callbacks\n");
     if (!g_h_udp_create || !g_h_udp_start || !g_h_udp_connect || !g_h_udp_reconnect)
         log_printf("[cpp_arena] !! network scope hooks failed: rollback would rewind the connection\n");
