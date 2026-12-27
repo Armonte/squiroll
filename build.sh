@@ -143,7 +143,7 @@ SH_DEFINES="-DZYDIS_STATIC_BUILD -DZYCORE_STATIC_BUILD"
 GK_INCLUDES="/I deps/GekkoNet/GekkoLib/include /I deps/GekkoNet/GekkoLib/thirdparty /I deps/GekkoNet/GekkoLib/thirdparty/asio"
 GK_DEFINES="-DGEKKONET_STATIC -DASIO_STANDALONE -D_WIN32_WINNT=0x0601 -D_SILENCE_CXX23_ALIGNED_STORAGE_DEPRECATION_WARNING"
 GK_FORCE_INCLUDE="/FI winsock2.h"
-SQ_INCLUDES="/Isrc/shared /Isrc/Netcode/include"
+SQ_INCLUDES="/Isrc/shared /Isrc/Netcode/include /I deps/weyvelength/Client/include"
 
 # Common per-TU flags. Wrap in an array for safe space-handling.
 # /std:c++latest is silently ignored for .c inputs with /TC, so it lives
@@ -155,6 +155,14 @@ DEP_C_FLAGS=($WARNINGS $DEFINES $SH_DEFINES $GK_DEFINES $INCLUDES $SH_INCLUDES $
 DEP_CPP_FLAGS=("${DEP_C_FLAGS[@]}" /std:c++latest)
 # libdeflate uses SSE/AVX: it needs the normal stack rules, not the ones above.
 LD_FLAGS=($INCLUDES -DWIN32 -DNDEBUG -msse2 -O2 -w)
+# Weyvelength + libjuice (host codes). Normal stack rules here too, and its asio is
+# renamed so nothing is shared with the copy GekkoNet compiles with other flags.
+WV_FLAGS=($INCLUDES -DWIN32 -DNDEBUG -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DASIO_STANDALONE -Dasio=weyve_asio
+  -DJUICE_STATIC -DNO_SERVER -D_CRT_SECURE_NO_WARNINGS -msse2 -O2 -w
+  /I deps/weyvelength/Client/include /I deps/weyvelength/Client/include/private /I deps/weyvelength/Shared
+  /I deps/GekkoNet/GekkoLib/thirdparty/asio /I deps/weyvelength/Client/thirdparty/libjuice/include
+  /I deps/weyvelength/Client/thirdparty/libjuice/include/juice)
+WV_CPP_FLAGS=("${WV_FLAGS[@]}" /std:c++latest)
 SQ_FLAGS=($WARNINGS $DEFINES $SH_DEFINES $GK_DEFINES $INCLUDES $SH_INCLUDES $GK_INCLUDES $GK_FORCE_INCLUDE $FLAGS_BASE $OPT_FLAGS $SQ_INCLUDES /std:c++latest /Z7)
 
 # --- Helpers ----------------------------------------------------------------
@@ -225,8 +233,10 @@ echo "=== Stage 1: deps ==="
 DEP_C_SRCS=(deps/zydis/src/*.c deps/zydis/dependencies/zycore/src/*.c)
 DEP_CPP_SRCS=(deps/safetyhook/amalgamated-dist/safetyhook.cpp deps/GekkoNet/GekkoLib/src/*.cpp)
 LD_SRCS=(deps/libdeflate/lib/*.c deps/libdeflate/lib/x86/*.c)
+WV_C_SRCS=(deps/weyvelength/Client/thirdparty/libjuice/src/*.c)
+WV_CPP_SRCS=(deps/weyvelength/Client/src/*.cpp)
 DEP_OBJS=()
-for src in "${DEP_C_SRCS[@]}" "${DEP_CPP_SRCS[@]}" "${LD_SRCS[@]}"; do
+for src in "${DEP_C_SRCS[@]}" "${DEP_CPP_SRCS[@]}" "${LD_SRCS[@]}" "${WV_C_SRCS[@]}" "${WV_CPP_SRCS[@]}"; do
   DEP_OBJS+=("$(obj_path "$src" "$DEPS_DIR")")
 done
 # These are only compared with their own .cpp, so a changed GekkoNet header would
@@ -239,6 +249,13 @@ done
 compile_batch "$DEPS_DIR" "/TC" DEP_C_FLAGS "${DEP_C_SRCS[@]}"
 compile_batch "$DEPS_DIR" "/TP" DEP_CPP_FLAGS "${DEP_CPP_SRCS[@]}"
 compile_batch "$DEPS_DIR" "/TC" LD_FLAGS "${LD_SRCS[@]}"
+for src in "${WV_CPP_SRCS[@]}"; do
+  obj="$(obj_path "$src" "$DEPS_DIR")"
+  [ -f "$obj" ] || continue
+  if [ -n "$(find deps/weyvelength/Client/include deps/weyvelength/Shared -name '*.h' -newer "$obj" -print -quit)" ]; then rm -f "$obj"; fi
+done
+compile_batch "$DEPS_DIR" "/TC" WV_FLAGS "${WV_C_SRCS[@]}"
+compile_batch "$DEPS_DIR" "/TP" WV_CPP_FLAGS "${WV_CPP_SRCS[@]}"
 
 # --- Stage 2: squiroll TUs (incremental) -----------------------------------
 echo "=== Stage 2: squiroll ==="
@@ -280,7 +297,7 @@ fi
 
 if [ "$need_link" = "1" ]; then
   echo "=== Stage 4: link ==="
-  clang-cl-19 -m32 -fuse-ld=lld "${SQ_OBJS[@]}" "${DEP_OBJS[@]}" /link /DLL /DEBUG /PDB:Netcode.pdb $LIBPATHS user32.lib WS2_32.lib dbghelp.lib winmm.lib -exclude-all-symbols -kill-at /DEF:Netcode.def /OUT:Netcode.dll
+  clang-cl-19 -m32 -fuse-ld=lld "${SQ_OBJS[@]}" "${DEP_OBJS[@]}" /link /DLL /DEBUG /PDB:Netcode.pdb $LIBPATHS user32.lib WS2_32.lib mswsock.lib bcrypt.lib dbghelp.lib winmm.lib -exclude-all-symbols -kill-at /DEF:Netcode.def /OUT:Netcode.dll
 else
   echo "=== Stage 4: link skipped (up to date) ==="
 fi

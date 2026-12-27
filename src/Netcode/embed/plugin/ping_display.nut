@@ -1,6 +1,6 @@
 config = {
     enabled = true
-    simple = true     // ping and input delay only; false adds the rollback statistics
+    details = false   // ping and input delay only; true adds the rollback statistics
     great_threshold = 60
     good_threshold = 130
     bad_threshold = 200
@@ -78,7 +78,7 @@ class modifier extends modifier {
 				local pcol = (pv > cfg.bad_threshold) ? COL.ping_bad
 					: (pv > cfg.good_threshold) ? COL.ping_ok : COL.ping_good;
 
-				if (cfg.simple) {
+				if (!cfg.details) {
 					parts.append([pv + " ms", pcol]);
 					parts.append(["delay " + s.delay, COL.frame]);
 					if (s.desync > 0)parts.append(["DESYNC", COL.bad]);
@@ -125,6 +125,8 @@ class modifier extends modifier {
 
 			local x = 640.0 - (total / 2.0);
 			local y = 720.0 - cell - 6.0;   // sit near the bottom edge
+			// Dark backing: the text must be readable on pale stages.
+			::hud.rect(x - 6.0, y - 3.0, total + 12.0, cell + 6.0, 0.0, 0.0, 0.0, 0.6);
 			for (local i = 0; i < parts.len(); ++i) {
 				local col = parts[i][1];
 				// a=1.0, scale=SCALE passed explicitly (no default-coupling).

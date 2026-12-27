@@ -3925,9 +3925,9 @@ static void peer_lost(const char* why) {
     log_printf("[gekko_bridge] !! match over: %s\n", why);
     shutdown();
 
-    if (!call_script("network", "Disconnect")) {
+    if (!call_script("network", "OpponentLost")) {
         // Staying would leave a frozen match on screen with no way out.
-        log_printf("[gekko_bridge] !! ::network.Disconnect failed, closing the game\n");
+        log_printf("[gekko_bridge] !! ::network.OpponentLost failed, closing the game\n");
         log_flush();
         request_shutdown();
     }

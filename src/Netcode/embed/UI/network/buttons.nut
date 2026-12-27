@@ -120,6 +120,122 @@ class Port extends ::UI.Menu.Value.String {
     }
 }
 
+// What a page is for, under the title.
+class Subtitle extends ::UI.Menu.Struct.Label {
+    selectable = false;
+    function Initialize() {
+        base.Initialize();
+        elem.label.dx = @()(::UI.Menu.center - (width * sx) / 2);
+        elem.label.Set(elem.label.str);
+        elem.label.blue = 0.6;
+    }
+}
+
+// Host with a code / enter one. The same code joins a waiting host and watches a
+// match that has started.
+class HostCode extends ::UI.Menu.Struct.Label {
+    function OnClick() {
+        if (lock)return;
+        ::network.local_device_id = ::input_all.GetLastDevice();
+        if (!::netplay.HostGame())::Dialog(0, ::format(::netplay.Text("port_used"), ::config.network.hosting_port));
+    }
+}
+
+class JoinCode extends ::UI.Menu.Struct.Label {
+    function OnClick() {
+        if (lock)return;
+        ::network.local_device_id = ::input_all.GetLastDevice();
+        ::Dialog(2, ::netplay.Text("enter_code"), function(ret) {
+            if (!ret)return;
+            local code = ::UI.Network.Buttons.ParseCode(ret);
+            if (!code)return ::Dialog(0, ::netplay.Text("bad_code"));
+            ::netplay.JoinGame(code);
+        }, ::UI.Network.Buttons.CopiedCode());
+    }
+}
+
+// 3 to 8 characters without 0, O, 1 and I; spaces and dashes are for the reader.
+function ParseCode(text) {
+    local code = "";
+    foreach (c in text.toupper()) {
+        if (c == ' ' || c == '-')continue;
+        if ("ABCDEFGHJKLMNPQRSTUVWXYZ23456789".find(c.tochar()) == null)return null;
+        code += c.tochar();
+    }
+    return code.len() >= 3 && code.len() <= 8 ? code : null;
+}
+
+function CopiedCode() {
+    local text = strip(::manbow.GetClipboardString() + "");
+    return text.len() <= 8 && ParseCode(text) == text ? text : "";
+}
+
+class GamesList extends ::UI.Menu.Struct.Label {
+    function OnClick() {
+        if (lock)return;
+        target.ShowPage(1);
+    }
+}
+
+// First line of the games list.
+class GamesStatus extends ::UI.Menu.Entry {
+    count = -1;   // -1: no answer yet, -2: no server
+    function Initialize() {
+        elem = {label = ::UI.Text({
+            dx = @()(::UI.Menu.center - (width * sx) / 2)
+            y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
+            blue = 0.6
+        })};
+    }
+    function Update() {
+        local str = count > 0 ? ::format(::netplay.Text("games_count"), count)
+            : ::netplay.Text(count == 0 ? "games_none" : count == -1 ? "games_loading" : "room_server");
+        if (str != elem.label.str)elem.label.Set(str);
+        base.Update();
+    }
+}
+
+// One game of the list: join it, or watch it when it has started.
+class Game extends ::UI.Menu.Entry {
+    selectable = false;
+    game = null;
+
+    function Initialize() {
+        elem = {
+            label = ::UI.Text({
+                max_length = 380
+                x = ::UI.Menu.left
+                y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
+            })
+            val = ::UI.Text({
+                dx = @()(::UI.Menu.right - (width * sx))
+                y = ::UI.Menu.item_y + (idx * ::UI.Menu.spacing)
+            })
+        };
+        SetGame(game);
+    }
+
+    function SetGame(g) {
+        game = g;
+        selectable = g != null;
+        if (!elem)return;
+        local name = g ? g.name : "";
+        local state = g ? ::netplay.Text(g.playing ? "running_game" : "open_game") : "";
+        if (name != elem.label.str)elem.label.Set(name);
+        if (state != elem.val.str)elem.val.Set(state);
+        elem.val.red = g && g.playing ? 1 : 0.4;
+        elem.val.blue = g && g.playing ? 0.3 : 0.5;
+        elem.val.green = g && g.playing && !g.viewers ? 0.35 : 1;
+    }
+
+    function OnClick() {
+        if (!game)return;
+        if (game.playing && !game.viewers)return ::Dialog(0, ::netplay.Text("no_viewers"));
+        ::network.local_device_id = ::input_all.GetLastDevice();
+        ::netplay.JoinGame(game.code);
+    }
+}
+
 // Host / join / watch by address.
 class Direct extends ::UI.Menu.Struct.Label {
     function OnClick() {

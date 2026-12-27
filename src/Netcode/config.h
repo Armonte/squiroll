@@ -40,6 +40,10 @@ const char* get_lobby_host(const char* host);
 const char* get_lobby_port(const char* port);
 const char* get_lobby_pass(const char* pass);
 
+const char* get_room_server();
+int32_t get_room_port();
+bool get_room_listed();
+
 bool get_hitbox_vis_enabled();
 int32_t get_hitbox_border_width();
 float get_hitbox_inner_alpha();

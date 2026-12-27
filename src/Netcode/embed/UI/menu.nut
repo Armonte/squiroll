@@ -200,10 +200,15 @@ function Create(...) {
 
         is_suspend = false;
         ::sound.PlayBGM(::savedata.GetTitleBGMID());
-        if (::network.return_code == 0)::Dialog(0, ::menu.common.GetMessageText("disconnect"));
-
+        local lost = ::network.return_code == 0;
+        ::network.return_code = -1;
         ::network.Terminate();
-        Update = UpdateMain;
+        // loop.End() takes this scene's Update after Resume(), which would cut off a
+        // dialog opened here, so it opens on the first update.
+        Update = !lost ? UpdateMain : function () {
+            Update = UpdateMain;
+            ::Dialog(0, ::menu.common.GetMessageText("disconnect"));
+        };
         ::menu.cursor.Activate();
         ::menu.back.Activate();
         BeginAnime();
@@ -218,6 +223,11 @@ function Create(...) {
             common_callback_cancel();
             Update = UpdateMain;
         }
+    }
+
+    function ShowPage(idx) {
+        cursor_page.val = idx;
+        cursor_index <- CreateIndexCursor(page[idx].item);
     }
 
     function UpdateMain() {

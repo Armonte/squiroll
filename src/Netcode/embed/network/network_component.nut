@@ -68,6 +68,7 @@ function Initialize() {
 
 function Terminate() {
     ::netplay.Terminate();
+    if (!::netplay.keep_room)::room.close();
 	request = null;
 	// Rollback: clear any armed-but-unfired gekko watch (and tear down a live
 	// session) so a cancelled/aborted online match can't arm gekko on a later
@@ -98,6 +99,12 @@ function Disconnect( scene = true ) {
 			}
 		});
 	}else::network.Terminate();
+}
+
+// The opponent is gone: back to the menu, which says so.
+function OpponentLost() {
+	return_code = 0;
+	Disconnect();
 }
 
 IsActive <- @()inst != null;

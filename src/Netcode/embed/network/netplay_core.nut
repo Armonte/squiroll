@@ -9,7 +9,7 @@ class Server extends ::manbow.NetworkServer {
             rand_seed = ::network.rand_seed
             is_parent_vs = true
             allow_watch = ::network.allow_watch
-            hide_ip = ::setting.network.hide_ip || !::setting.network.share_watch_ip
+            hide_ip = ::room.state() || ::setting.network.hide_ip || !::setting.network.share_watch_ip
             use_lobby = ::network.use_lobby
             name = ::config.network.player_name.len() > 16 ? "P1" : ::config.network.player_name
             color = ::network.color_num[0]
@@ -59,8 +59,7 @@ class Server extends ::manbow.NetworkServer {
             // Gone before the match was accepted: keep hosting.
             if (::netplay.phase == "prompt")::network.request = null;
             else {
-                ::network.return_code = 0;   // the menu says so
-                ::network.Disconnect();
+                ::network.OpponentLost();
             }
         }.bindenv(this);
         ReceiveFromChild = function(id,table) {
@@ -96,13 +95,16 @@ class Server extends ::manbow.NetworkServer {
             ::print("lobby is offline");
             return false;
         }
-        if (::config.network.upnp) {
+        local by_code = mode & 4;   // everybody comes through ::room, on this PC
+        if (::config.network.upnp && !by_code) {
             ::network.upnp_port = port;
             try local ret = ::UPnP.AddPort(port, port, "UDP")
             catch(e);
         }else ::network.upnp_port = 0;
         ::network.Initialize();
-        ::network.client_num = 2;
+        // The game sends further viewers on to the players it already serves, by
+        // address. That cannot work with codes, so the host serves them all.
+        ::network.client_num = by_code ? 8 : 2;
         ::network.inst_connect = this;
         if (!Init(port,::network.client_num)) {
             ::print("cannot listen on port " + port + "\n");
@@ -155,6 +157,7 @@ class Server extends ::manbow.NetworkServer {
                 + " client_want=" + ::network.request.rollback_wanted
                 + " -> use_rollback=" + ::network.use_rollback + "\n");
         ::network.peer_delay = ::network.request.input_delay;
+        ::room.set_playing();
         ::network.request = null;
         ::sound.PlaySE(120);
         local packet = Reply.Yes();
@@ -269,8 +272,7 @@ class Client extends ::manbow.NetworkClient {
                 local t = {message = "end_vs"};
                 for (local i = 0; i < ::network.client_num; ++i)
                     SendToChild(i,t);
-                ::network.return_code = 0;
-                ::network.Disconnect();
+                ::network.OpponentLost();
                 return;
             }
             if (::network.is_watch)return Reconnect();

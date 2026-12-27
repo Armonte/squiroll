@@ -63,6 +63,12 @@ CONFIG_STR(LOBBY, PORT, "lobby_port", "1550");
 #endif
 CONFIG_STR(LOBBY, PASS, "lobby_password", "kzxmckfqbpqieh8rw<rczuturKfnsjxhauhybttboiuuzmWdmnt5mnlczpythaxf");
 
+// Host codes and the games list (a Weyvelength server, see room.h).
+#define ROOMS_SECTION_NAME "rooms"
+CONFIG_STR(ROOMS, SERVER, "server", "2dfm.org");
+CONFIG_INT(ROOMS, PORT, "port", 5555);
+CONFIG_BOL(ROOMS, LISTED, "listed", true);
+
 #define HITBOX_VIS_SECTION_NAME "hitbox_vis"
 CONFIG_BOL(HITBOX_VIS, ENABLED, "enabled", false);
 CONFIG_INT(HITBOX_VIS, BORDER_WIDTH, "border_width", 2);
@@ -125,6 +131,10 @@ static inline constexpr const char
         CONFIG_DEFAULT(LOBBY, HOST),
         CONFIG_DEFAULT(LOBBY, PORT),
         CONFIG_DEFAULT(LOBBY, PASS),
+
+        CONFIG_DEFAULT(ROOMS, SERVER),
+        CONFIG_DEFAULT(ROOMS, PORT),
+        CONFIG_DEFAULT(ROOMS, LISTED),
 
         CONFIG_DEFAULT(HITBOX_VIS, ENABLED),
         CONFIG_DEFAULT(HITBOX_VIS, BORDER_WIDTH),
@@ -354,6 +364,26 @@ const char* get_lobby_pass(const char* pass) {
         pass = LOBBY_PASS_BUFFER;
     }
     return pass;
+}
+
+// ====================
+// ROOMS
+// ====================
+
+static char ROOMS_SERVER_BUFFER[256]{ '\0' };
+const char* get_room_server() {
+    return use_config && get_config_string(ROOMS_SECTION_NAME, ROOMS_SERVER_KEY, ROOMS_SERVER_BUFFER)
+        ? ROOMS_SERVER_BUFFER : ROOMS_SERVER_DEFAULT_STR;
+}
+
+static char ROOMS_PORT_BUFFER[16]{ '\0' };
+int32_t get_room_port() {
+    return GET_INT_CONFIG(ROOMS, PORT);
+}
+
+static char ROOMS_LISTED_BUFFER[8]{ '\0' };
+bool get_room_listed() {
+    return GET_BOOL_CONFIG(ROOMS, LISTED);
 }
 
 // ====================

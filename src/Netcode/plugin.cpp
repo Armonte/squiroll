@@ -27,6 +27,7 @@ namespace fs = std::filesystem;
 #include "file_replacement.h"
 #include "alloc_man.h"
 #include "lobby.h"
+#include "room.h"
 #include "sq_debug.h"
 #include "gekko_bridge.h"
 #include "hidden_run.h"
@@ -208,6 +209,7 @@ static inline void set_network_constants(HSQUIRRELVM v) {
     sq_setbool(v, _SC("gekko_enabled"), get_gekko_enabled());
     sq_setinteger(v, _SC("input_delay"), get_input_delay());
     sq_setbool(v, _SC("auto_accept"),get_auto_accept_enabled());
+    sq_setbool(v, _SC("list_game"), get_room_listed());
     //only add to config file if needed
     //sq_setbool(v, _SC("hide_lobby"), false);//more useful once we get custom lobbies
 }
@@ -267,6 +269,8 @@ SQInteger reset_punch_ip(HSQUIRRELVM v) {
 }
 
 static void set_clipboard(const char* str, size_t length) {
+    // Never replace what the user of this PC has copied.
+    if (hidden_run::enabled()) return log_printf("[ui] clipboard: %s\n", str);
     OpenClipboard(NULL);
     EmptyClipboard();
     if (length) {
@@ -282,6 +286,48 @@ static void set_clipboard(const char* str, size_t length) {
 SQInteger copy_punch_ip(HSQUIRRELVM v) {
     set_clipboard(punch_ip_buffer, punch_ip_len);
     return 0;
+}
+
+// ::room -- host codes and the games list, see room.h
+static SQInteger room_host(HSQUIRRELVM v) {
+    const SQChar* name;
+    SQInteger port;
+    SQBool listed, viewers;
+    if (sq_gettop(v) != 5 || SQ_FAILED(sq_getstring(v, 2, &name)) || SQ_FAILED(sq_getinteger(v, 3, &port)) ||
+        SQ_FAILED(sq_getbool(v, 4, &listed)) || SQ_FAILED(sq_getbool(v, 5, &viewers)))
+        return sq_throwerror(v, _SC("Expected: <name> <port> <listed> <viewers>"));
+    room::host(name, (uint16_t)port, listed, viewers);
+    return 0;
+}
+
+static SQInteger room_join(HSQUIRRELVM v) {
+    const SQChar *name, *code;
+    if (sq_gettop(v) != 3 || SQ_FAILED(sq_getstring(v, 2, &name)) || SQ_FAILED(sq_getstring(v, 3, &code)))
+        return sq_throwerror(v, _SC("Expected: <name> <code>"));
+    room::join(name, code);
+    return 0;
+}
+
+// games(): how many the list has, -1 until the server has answered.
+// game(i): one of them as {code, name, playing, viewers}.
+static std::vector<room::Game> room_list;
+
+static SQInteger room_games(HSQUIRRELVM v) {
+    sq_pushinteger(v, room::games(room_list) ? (SQInteger)room_list.size() : -1);
+    return 1;
+}
+
+static SQInteger room_game(HSQUIRRELVM v) {
+    SQInteger i;
+    if (sq_gettop(v) != 2 || SQ_FAILED(sq_getinteger(v, 2, &i))) return sq_throwerror(v, _SC("Expected: <index>"));
+    if (i < 0 || (size_t)i >= room_list.size()) return 0;
+    const room::Game& g = room_list[i];
+    sq_newtable(v);
+    sq_setstring(v, _SC("code"), g.code.c_str());
+    sq_setstring(v, _SC("name"), g.name.c_str());
+    sq_setbool(v, _SC("playing"), g.playing);
+    sq_setbool(v, _SC("viewers"), g.viewers);
+    return 1;
 }
 
 SQInteger copy_to_clipboard(HSQUIRRELVM v) {
@@ -992,6 +1038,35 @@ extern "C" {
                 sq_setfunc(v, _SC("ip_available"), SQPUSH_BOOL_FUNC(punch_ip_updated));
                 sq_setfunc(v, _SC("copy_ip_to_clipboard"), copy_punch_ip);
                 sq_setfunc(v, _SC("ignore_ping"), ignore_lobby_punch_ping);
+            });
+
+            sq_createtable(v, _SC("room"), [](HSQUIRRELVM v) {
+                sq_setfunc(v, _SC("host"), room_host);
+                sq_setfunc(v, _SC("join"), room_join);
+                sq_setfunc(v, _SC("games"), room_games);
+                sq_setfunc(v, _SC("game"), room_game);
+                sq_setfunc(v, _SC("state"), SQPUSH_INT_FUNC(room::state()));
+                sq_setfunc(v, _SC("port"), SQPUSH_INT_FUNC(room::port()));
+                sq_setfunc(v, _SC("playing"), SQPUSH_BOOL_FUNC(room::playing()));
+                sq_setfunc(v, _SC("relayed"), SQPUSH_BOOL_FUNC(room::relayed()));
+                sq_setfunc(v, _SC("browse_failed"), SQPUSH_BOOL_FUNC(room::browse_failed()));
+                sq_setfunc(v, _SC("close"), [](HSQUIRRELVM v) -> SQInteger { room::close(); return 0; });
+                sq_setfunc(v, _SC("set_playing"), [](HSQUIRRELVM v) -> SQInteger { room::set_playing(); return 0; });
+                sq_setfunc(v, _SC("set_port"), [](HSQUIRRELVM v) -> SQInteger {
+                    SQInteger port;
+                    if (sq_gettop(v) == 2 && SQ_SUCCEEDED(sq_getinteger(v, 2, &port))) room::set_port((uint16_t)port);
+                    return 0;
+                });
+                sq_setfunc(v, _SC("browse"), [](HSQUIRRELVM v) -> SQInteger { room::browse(); return 0; });
+                sq_setfunc(v, _SC("stop_browsing"), [](HSQUIRRELVM v) -> SQInteger { room::stop_browsing(); return 0; });
+                sq_setfunc(v, _SC("code"), [](HSQUIRRELVM v) -> SQInteger {
+                    sq_pushstring(v, room::code().c_str(), -1);
+                    return 1;
+                });
+                sq_setfunc(v, _SC("error"), [](HSQUIRRELVM v) -> SQInteger {
+                    sq_pushstring(v, room::error(), -1);
+                    return 1;
+                });
             });
 
             // debug table setup

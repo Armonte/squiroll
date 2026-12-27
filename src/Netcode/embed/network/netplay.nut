@@ -7,11 +7,13 @@ Init();
 
 // What online play is doing between the network menu and the match. The menu is
 // locked while this is set, the popups show it, and B always goes back.
+//   "room"   hosting with a code
 //   "lobby"  connecting to the lobby server
 //   "wait"   hosting in the lobby             "find"   looking for a host
 //   "meet"   found one, connecting to it
 //   "prompt" somebody asks for a match        "asked"  waiting for their answer
-//   "host" / "join" / "watch"                 the same by address
+//   "join" / "watch"                          by code or by address
+//   "host"   hosting by address
 //   "start"  the match (or the stream) is loading
 phase <- null;
 abort <- null;     // a reason to give up, set from inside a network callback
@@ -68,6 +70,38 @@ function SetLobby(idx) {
     ::config.Save();
     time_stamp = ::manbow.timeGetTime() - 9000;
     ::LOBBY.Close();
+}
+
+// ---- host codes (::room) ----
+
+room_code <- "";       // the code that was copied last
+keep_room <- false;    // ::network.Terminate() leaves the room open
+
+function HostGame() {
+    ::network.use_lobby = false;
+    local port = OpenRoomServer();
+    if (!port)return false;
+    room_code = "";
+    ::room.host(::config.network.player_name, port, ::setting.network.list_game, ::config.network.allow_watch);
+    Enter("room", UpdateRoomHost);
+    return true;
+}
+
+// Only this PC connects to the port, so when it is taken any other one will do.
+function OpenRoomServer() {
+    for (local i = 0; i < 10; ++i) {
+        local port = ::config.network.hosting_port + i;
+        if (port > 65535)break;
+        if (::network.StartupServer(port, 4))return port;
+    }
+    ::network.Terminate();
+    return 0;
+}
+
+function JoinGame(code) {
+    ::network.use_lobby = false;
+    ::room.join(::config.network.player_name, code);
+    Enter("join", UpdateRoomJoin);
 }
 
 // Direct (by address) connections.
@@ -132,6 +166,15 @@ function SearchAgain() {
 
 // Listen again after a request that came to nothing.
 function WaitAgain() {
+    if (::room.state()) {
+        keep_room = true;
+        ::network.Terminate();
+        local port = OpenRoomServer();
+        keep_room = false;
+        if (!port)return Stop(::format(Text("port_used"), ::config.network.hosting_port));
+        ::room.set_port(port);
+        return Enter("room", UpdateRoomHost);
+    }
     ::network.Terminate();
     ::LOBBY.Connect("","","",::config.network.lobby_name,::config.network.lobby_name);
     user_state = ::LOBBY.WAIT_INCOMMING;
@@ -164,6 +207,10 @@ function OpponentName() {
 // The line at the top of the screen, null when there is nothing to say.
 function StatusText() {
     switch (phase) {
+        case "room":
+            if (room_code == "" || ::room.code() != room_code)return Text("room_connecting");
+            return (::setting.network.hide_ip ? Text("room_hidden") : ::format(Text("room_open"), room_code))
+                + "\\n" + Text("wait_match");
         case "lobby": return Text("lobby_connecting");
         case "wait": return Text("wait_match");
         case "find": return Text("find_match");
@@ -181,7 +228,9 @@ function StatusText() {
 // The box in the middle, null when nobody asks for a match.
 function RequestText() {
     if (!::network.request || (phase != "prompt" && phase != "asked"))return null;
-    return ::format(Text(phase), OpponentName(), ::network.GetDelay(), ::math.fmax(0, 30 - timeout / 60).tointeger());
+    local ping = ::network.GetDelay();   // nonsense until the first measurement
+    return ::format(Text(phase), OpponentName(),
+        (ping >= 0 && ping < 10000 ? ping + " ms" : "...") + (::room.relayed() ? ", " + Text("relayed") : ""), ::math.fmax(0, 30 - timeout / 60).tointeger());
 }
 
 ::loop.AddTask(this);
