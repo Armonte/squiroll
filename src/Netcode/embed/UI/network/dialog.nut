@@ -105,12 +105,13 @@ function Prompt() {
     });
     Update = function() {
         local timeleft = 30 - (::netplay.timeout / 60);
-        if (!timeleft || ::network.ready) {
+        local req = ::network.request;
+        // The request is gone when the other player cancels or stops waiting.
+        if (!timeleft || ::network.ready || !req) {
             Terminate();
             ::loop.DeleteTask(this);
             return;
         }
-        local req = ::network.request;
         local str = ::format("%s \\n%s#%dms(%d)"
             data.item_table.match_found[0]
             ,req.name

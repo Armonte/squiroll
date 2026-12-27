@@ -175,7 +175,7 @@ function Initialize() {
             return;
         }
 
-        if (auto_connect == "menu_host" || auto_connect == "menu_join" || auto_connect == "menu_watch" || auto_connect.find("replay:") == 0) {
+        if (auto_connect == "menu_host" || auto_connect.find("lobby_") == 0 || auto_connect == "menu_join" || auto_connect == "menu_watch" || auto_connect.find("replay:") == 0) {
             ::menu.title.Initialize();
             if (auto_connect.find("replay:") != 0) ::menu.network.Initialize();
             ::manbow.CompileFile("squiroll/test_driver.nut", {});

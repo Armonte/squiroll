@@ -2,6 +2,8 @@
 // the network menu, character select, all rounds and the rematch, with the
 // button presses supplied by SQUIROLL_AUTOPILOT. Only observes and starts the
 // connection; it never writes battle state.
+// SQUIROLL_AUTO_CONNECT=lobby_host / lobby_join: the same through the lobby server in netcode.ini
+// (lobby_ignore: a host that never answers the request).
 // SQUIROLL_AUTO_CONNECT=replay:<file>: play that replay back and report the same.
 local driver = {
     ticks = 0
@@ -26,6 +28,12 @@ local driver = {
             if (::setting.network.auto_connect == "menu_host") {
                 ::config.network.hosting_port = ::setting.network.peer_port;
                 ::UI.Network.Buttons.StartHost();
+            } else if (mode.find("lobby_") == 0) {
+                ::config.network.hosting_port = ::setting.network.peer_port;
+                if (mode == "lobby_join") ++::config.network.hosting_port;   // both may run on one PC
+                ::config.network.upnp = false;
+                ::setting.network.auto_accept = mode == "lobby_host";
+                ::netplay.BeginMatchmaking(0, mode != "lobby_join");
             } else ::UI.Network.Buttons.Join(::setting.network.peer_ip, ::setting.network.peer_port, mode == "menu_watch");
         }
         local scene = "other";

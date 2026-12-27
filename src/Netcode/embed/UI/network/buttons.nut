@@ -90,7 +90,8 @@ class Matchmaking extends ::UI.Menu.Entry {
         elem.val.right = elem.val.x + w + 8;
         elem.val.top = elem.val.y + 10;
         elem.val.bottom = elem.val.top + h + 3;
-        elem.val.cursor.val = room_title.find(::config.network.lobby_name);
+        local room = room_title.find(::config.network.lobby_name);
+        elem.val.cursor.val = room == null ? 0 : room;   // a saved room that is not listed
     }
 
     function Update() {

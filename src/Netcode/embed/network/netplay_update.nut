@@ -20,7 +20,16 @@ function UpdateIdle() {
 
 function UpdatePrompt() {
     timeout++;
-    if (::setting.network.auto_accept || ::input_all.b0 == 1)::network.AcceptMatch();
+    if (!::network.request) {   // cancelled by the other player
+        update = UpdateMatch;
+        return;
+    }
+    if (::setting.network.auto_accept || ::input_all.b0 == 1) {
+        // Once only: the request is used up while the screen fades.
+        update = UpdateIdle;
+        ::network.AcceptMatch();
+        return;
+    }
     if (::input_all.b1 == 1) {
         ::network.RejectMatch();
         update = UpdateMatch;
