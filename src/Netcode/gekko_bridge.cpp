@@ -598,16 +598,23 @@ static void rdr_save(void** obj) {
 // -> asymmetric held-direction counters entering round 2 (sqtext f0: rsv_x
 // -16 vs 0). Drop them: read = write, so vanilla starts from an empty ring
 // and the delay protocol refills it symmetrically.
-static void flush_recorder_rings() {
+//
+// At the START the leftovers are the delay protocol's queued inputs (one per
+// frame of delay). Rollback never plays them, and the recorder is also the replay:
+// keeping them there made every replay's first round run that many frames late.
+// Take them back out (write = read) so the replay holds what was played.
+static void flush_recorder_rings(bool at_start) {
     if (!g_active_input_session) return;
     auto* rec = g_active_input_session->input_recorder.get();
     if (!rec) return;
     for (size_t i = 0; i < rec->devices.size(); ++i) {
         auto* d = rec->devices[i].get();
         if (!d) continue;
-        log_printf("[gekko_bridge] recorder ring %zu flushed: ri %u -> wi %u\n",
-                   i, (unsigned)d->input_read_idx, (unsigned)d->input_write_idx);
-        d->input_read_idx = d->input_write_idx;
+        log_printf("[gekko_bridge] recorder ring %zu flushed at %s: ri %u, wi %u\n",
+                   i, at_start ? "start" : "end",
+                   (unsigned)d->input_read_idx, (unsigned)d->input_write_idx);
+        if (at_start) d->input_write_idx = d->input_read_idx;
+        else          d->input_read_idx = d->input_write_idx;
     }
 }
 
@@ -4830,7 +4837,7 @@ static void disarm_for_round_end() {
     }
     if (!g_solo) refresh_vanilla_input_timeouts();   // the vanilla SyncInput resumes next
     if (!g_solo) reader_unbind();                     // give the sim its vanilla input readers back
-    if (!g_solo) flush_recorder_rings();              // no leftover injected inputs for the vanilla loop
+    if (!g_solo) flush_recorder_rings(false);         // no leftover injected inputs for the vanilla loop
     g_f0_input_reset_done = false;                    // next session re-applies the frame-0 baseline
     g_active = false;
     g_session_started = false;
@@ -4938,7 +4945,7 @@ bool tick() {
                 // Both peers start gekko frame 0 from EMPTY recorder rings: the
                 // hold feed above and the transition may have queued frames the
                 // sim never consumed (and differently per peer).
-                if (!g_solo) flush_recorder_rings();
+                if (!g_solo) flush_recorder_rings(true);
                 // vs.Initialize already ran under the vanilla loop and
                 // the intro played out before the session was created
                 // at Round_Fight — so there is nothing deferred to run

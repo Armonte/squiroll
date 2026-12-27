@@ -472,9 +472,9 @@ static const char* read_env_static(const char* name, char* buf, size_t buf_len) 
     return buf;
 }
 
-static char NETWORK_AUTO_CONNECT_BUFFER[32]{ '\0' };
+static char NETWORK_AUTO_CONNECT_BUFFER[128]{ '\0' };
 const char* get_auto_connect() {
-    static char env_buf[32];
+    static char env_buf[128];
     static int env_state = 0;  // 0=unread, 1=found, 2=missing
     if (env_state == 0) {
         env_state = read_env_static("SQUIROLL_AUTO_CONNECT", env_buf, sizeof(env_buf))
