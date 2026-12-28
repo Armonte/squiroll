@@ -270,6 +270,9 @@ static int collect(Region* r) {
             // th155+0x3AB1A. Exclude so the head stays forward-live. SIM pools in
             // this same table (Actor2D 0x49B370/390, Camera2D 0x49B410) MUST
             // still roll back -- do NOT widen this to a range.
+            // Index and constant buffer pool: same case. Rewinding its head handed a
+            // live buffer to the next orb effect (crash at th155+0x3ABA9).
+            { (uintptr_t)(0x49B2F0_R), (uintptr_t)(0x49B2F0_R) + 0x20  }, // D3D11Index/ConstantBuffer pool (render, forward-only)
             { (uintptr_t)(0x49B310_R), (uintptr_t)(0x49B310_R) + 0x20  }, // D3D11VertexBuffer pool (render, forward-only)
             { (uintptr_t)(0x4DAD10_R), (uintptr_t)(0x4DAD10_R) + 4    }, // _Wndproc window/input state
             // LOWER D3D PIPELINE-STATE SHADOW BLOCK (2026-09-06). The

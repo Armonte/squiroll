@@ -174,6 +174,12 @@ static inline void set_network_constants(HSQUIRRELVM v) {
                     if (_stricmp(t, ROSTER[r]) == 0) { pick[n] = ROSTER[r]; break; }
                 ++n;
             }
+            // Two-player test matches: both sides get the same values, so only
+            // when set by hand. SQUIROLL_STAGE = background id, SQUIROLL_SPELL = 0..2.
+            char num[8] = {0};
+            sq_setbool(v, _SC("chars_fixed"), true);
+            if (GetEnvironmentVariableA("SQUIROLL_STAGE", num, sizeof num) > 0) sq_setinteger(v, _SC("test_stage"), atoi(num));
+            if (GetEnvironmentVariableA("SQUIROLL_SPELL", num, sizeof num) > 0) sq_setinteger(v, _SC("test_spell"), atoi(num));
         } else {
             char sb[24] = {0};
             if (GetEnvironmentVariableA("SQUIROLL_INPUT_SEED", sb, sizeof sb) > 0) {

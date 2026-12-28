@@ -226,7 +226,7 @@ static void* thiscall glyph_reserve_hook(int self, unsigned int new_capacity) {
 static void* thiscall begin_streaming_hook(int self) {
     bool prev = g_route_vbpool;
     uint32_t p = (uint32_t)self;
-    if (p == (uint32_t)(0x49B310_R) || p == (uint32_t)(0x49B2D0_R))
+    if (p == (uint32_t)(0x49B310_R) || p == (uint32_t)(0x49B2F0_R) || p == (uint32_t)(0x49B2D0_R))
         g_route_vbpool = true;
     void* r = g_h_beginstream.unsafe_thiscall<void*>(self);
     g_route_vbpool = prev;

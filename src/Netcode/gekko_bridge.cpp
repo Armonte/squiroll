@@ -21,6 +21,7 @@
 #include "netcode.h"
 #include "net_tunnel.h"
 #include "free_guard.h"
+#include "fx_buffers.h"
 #include "text_vb_heal.h"
 #include "input_session_layout.h"
 #include "util.h"
@@ -3667,7 +3668,7 @@ void advance_one_frame() {
         if ((g_trace_frame % 30) == 0)
             log_printf("[hb] forward f=%d t=%ums\n", g_trace_frame,
                        GetTickCount() - t_start);
-        if ((g_trace_frame % 240) == 239) text_vb_heal::log_stats();
+        if ((g_trace_frame % 240) == 239) { text_vb_heal::log_stats(); fx_buffers::log_stats(); }
 
         static int exit_frame = -2;
         if (exit_frame == -2) {

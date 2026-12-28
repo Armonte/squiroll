@@ -117,10 +117,13 @@ uint32_t sim_real_frame() { return g_real_frame; }
 // How evenly the fight's frames reach the screen: the time between two of them.
 static void note_shown(uint64_t now) {
     static uint64_t last = 0;
-    static uint32_t frames = 0, over4 = 0, over8 = 0, worst = 0;
+    static uint32_t frames = 0, over4 = 0, over8 = 0, worst = 0, breaks = 0;
     const uint64_t gap = now - last;
     last = now;
-    if (gap > qpc_second_frequency / 10) return;   // the first one, or a load
+    if (gap > qpc_second_frequency / 10) {   // the first one, a load, or a freeze
+        ++breaks;
+        return;
+    }
     ++frames;
     const uint32_t us = (uint32_t)(gap * 1000000 / qpc_second_frequency);
     const uint32_t late = us > 16667 ? us - 16667 : 0;
@@ -128,7 +131,7 @@ static void note_shown(uint64_t now) {
     over8 += late > 8000;
     if (late > worst) worst = late;
     if (frames % 600) return;
-    log_printf("[pace] %u fight frames shown: %u over 4 ms late, %u over 8 ms, worst %u us\n", frames, over4, over8, worst);
+    log_printf("[pace] %u fight frames shown: %u over 4 ms late, %u over 8 ms, worst %u us, %u breaks over 100 ms\n", frames, over4, over8, worst, breaks);
 }
 
 void stdcall better_game_loop() {

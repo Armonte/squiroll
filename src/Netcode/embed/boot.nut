@@ -87,6 +87,15 @@ function OverrideCSSForAutoConnect() {
         param.spell[1] = 0;
         param.background_id = 26;
         param.bgm_id = 1;
+        local net = ::setting.network;
+        if ("chars_fixed" in net) {
+            param.master_name[0] = net.chars_m0;
+            param.slave_name[0]  = net.chars_s0;
+            param.master_name[1] = net.chars_m1;
+            param.slave_name[1]  = net.chars_s1;
+            if ("test_stage" in net) param.background_id = net.test_stage;
+            if ("test_spell" in net) param.spell[0] = param.spell[1] = net.test_spell;
+        }
         param.seed = ::network.rand_seed;
 
         ::print("[squiroll boot] CSS override our_slot=" + our_slot
