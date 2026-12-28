@@ -314,15 +314,25 @@ function End() {
 	::loop.EndWithFade();
 }
 
+// Tasks run in table order. The game uses actor.tostring() as the key, which is a
+// memory address, so the order was different on the two PCs: the gauges of Mamizou
+// and Futo read the sliding life bar before it moved on one PC and after it on the
+// other. The lowest free number as the key makes the table run them in slot order.
+function _FindTask( actor ) {
+	foreach( k, v in task ) if (v == actor) return k;
+	return null;
+}
+
 function AddTask( actor ) {
-	task[actor.tostring()] <- actor;
+	if (_FindTask(actor) != null) return;
+	local k = 0;
+	while (k in task) ++k;
+	task[k] <- actor;
 }
 
 function DeleteTask( actor ) {
-	if (actor.tostring() in task)
-	{
-		delete task[actor.tostring()];
-	}
+	local k = _FindTask(actor);
+	if (k != null) delete task[k];
 }
 
 function SetTimeStop( n ){time_stop_count = n;}
