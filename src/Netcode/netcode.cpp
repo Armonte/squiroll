@@ -824,6 +824,18 @@ void thiscall WriteSingleInput_hook(TF4InputRecorderDevice* self, uint16_t input
     block_new_button_presses = false;
 }
 
+// Copies recorded inputs [from, to) for a viewer that asked for them (game thread
+// during a session, network thread otherwise). The recorder also holds what the
+// delay netcode queued for frames to come. Rollback drops that when it takes over,
+// and a viewer keeps the first version it gets: it had other inputs than the players
+// in the first frames of the fight. So only frames that were played are sent.
+int thiscall CopyInputsForViewer_hook(TF4InputRecorderDevice* self, uint16_t* out, uint32_t from, uint32_t to) {
+    if (!self->__bool_8 && gekko_bridge::vanilla_input_queue_may_be_dropped())
+        to = std::min(to, (uint32_t)self->input_read_idx);
+    if (to <= from) return 0;
+    return ((int (thiscall*)(TF4InputRecorderDevice*, uint16_t*, uint32_t, uint32_t))(0x169AF0_R))(self, out, from, to);
+}
+
 void patch_sockets() {
 #if (NETPLAY_PATCH_TYPE == NETPLAY_DISABLE) && (CONNECTION_LOGGING & CONNECTION_LOGGING_UDP_PACKETS)
     hotpatch_icall(0x170501_R, WSASendTo_log);
@@ -894,6 +906,7 @@ void patch_netplay() {
 
     hotpatch_call(0xE2EC5_R, &SetLocalInput_hook);
     hotpatch_call(0xE35D5_R, &WriteSingleInput_hook);
+    hotpatch_call(0xDBB5F_R, &CopyInputsForViewer_hook);
 
     /*
     if (get_ipv6_enabled()) {

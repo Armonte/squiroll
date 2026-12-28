@@ -4705,6 +4705,7 @@ void shutdown() {
     g_session_started = false;
     g_solo = false;
     g_watch_for_fight = false;
+    g_watch_dual = false;
     g_match_setup_done = false;   // full teardown — next match re-runs one-time setup
     g_disarm_count = 0;
     g_roundend_latch = -1;
@@ -4748,6 +4749,7 @@ void hide_unconfirmed_inputs(bool hide) {
     }
 }
 
+bool vanilla_input_queue_may_be_dropped() { return g_watch_dual && !g_session_started; }
 int  battle_state()      { int st; return read_battle_state(&st) ? st : -1; }
 bool is_session_started(){ return g_session_started; }
 bool is_holding_transition() { return g_hold_transition; }

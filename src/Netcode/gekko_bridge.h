@@ -68,6 +68,7 @@ void pre_arm_poll();
 void shutdown();
 bool is_active();
 bool menu_mash_active();          // session exists; UDP poll runs in background
+bool vanilla_input_queue_may_be_dropped();   // a rollback match, outside its session
 int  battle_state();        // ::battle.state, -1 without a battle
 bool is_session_started(); // GekkoSessionStarted fired; tick() owns the frame
 // GekkoNet time sync: how far ahead of the remote this peer is. The game loop
