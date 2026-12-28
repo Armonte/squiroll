@@ -31,6 +31,7 @@ namespace fs = std::filesystem;
 #include "sq_debug.h"
 #include "gekko_bridge.h"
 #include "hidden_run.h"
+#include "sq_gc.h"
 #include "render_arena.h"
 #include "render_slot.h"
 #include "discord.h"
@@ -564,6 +565,10 @@ extern "C" {
             // mutually consistent. squiroll brackets plugin ctor + Update with
             // these (battle.nut _SetupModifiers); ::rollback.unsnapshotted(fn)
             // wraps them for hand-rolled render state. See render_arena.h.
+            sq_setfunc(v, _SC("__collect_garbage"), [](HSQUIRRELVM v) -> SQInteger {
+                sq_gc::collect(v);
+                return 0;
+            });
             sq_setfunc(v, _SC("__render_unsnap_enter"), [](HSQUIRRELVM) -> SQInteger {
                 render_arena::plugin_scope_enter(); return 0; });
             sq_setfunc(v, _SC("__render_unsnap_leave"), [](HSQUIRRELVM) -> SQInteger {

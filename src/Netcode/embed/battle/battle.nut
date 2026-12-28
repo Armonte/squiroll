@@ -243,6 +243,7 @@ function _SetupModifiers(param) {
 }
 
 function Create( param ) {
+	::__collect_garbage();   // what the last match left behind
 	::print("[bC] _HideNames\n");          _HideNames();
 	::print("[bC] _SetRPC\n");             _SetRPC(param);
 	::print("[bC] _SetCoreFunctions\n");   _SetCoreFunctions();

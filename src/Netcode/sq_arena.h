@@ -45,6 +45,8 @@ bool     load(const uint8_t* blob, uint32_t len);
 
 // Diagnostics.
 bool   installed();
+bool   contains(const void* p);   // anywhere in the arena
+bool   is_live(const void* p);    // p is a block handed out and not freed (p must be in the arena)
 size_t live_bytes();   // bytes currently handed out (excludes free-listed)
 // SQUIROLL_PAGEHIST: describe the block(s) covering a 4 KB page of the arena
 // (offset, requested size, size class, live/free, first payload dwords) into

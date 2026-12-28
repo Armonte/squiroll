@@ -190,7 +190,14 @@ static void* cdecl hook_realloc(void* block, int oldsize, size_t size) {
         if (size == 0) { arena_free(block); return nullptr; }
         void* p = arena_realloc(block, size);
         if (p) return p;
-        return g_h_realloc.unsafe_ccall<void*>(block, oldsize, size);
+        // Arena full: the block has to move. The real realloc does not know it
+        // and would stop the process.
+        p = g_h_malloc.unsafe_ccall<void*>(size);
+        if (!p) return nullptr;
+        const uint32_t had = ((Hdr*)((uint8_t*)block - sizeof(Hdr)))->reqsize;
+        memcpy(p, block, had < size ? had : size);
+        arena_free(block);
+        return p;
     }
     if (!block && render_arena::in_sq_scope()) {          // M3: fresh alloc in plugin scope
         void* p = render_arena::alloc(size);
@@ -285,6 +292,11 @@ uint8_t* base()      { return g_base; }
 uint32_t used()      { return g_meta ? g_meta->bump : 0; }
 uint32_t capacity()  { return ARENA_SIZE; }
 bool     installed() { return g_installed; }
+bool     contains(const void* p) { return in_arena(p); }
+bool     is_live(const void* p) {
+    return (const uint8_t*)p >= g_base + sizeof(Meta) + sizeof(Hdr) && (const uint8_t*)p < g_base + g_meta->bump
+        && ((const Hdr*)((const uint8_t*)p - sizeof(Hdr)))->magic == HDR_MAGIC;
+}
 size_t   live_bytes(){ return g_meta ? g_meta->live_bytes : 0; }
 
 uint32_t save(uint8_t* out, uint32_t cap) {

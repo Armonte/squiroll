@@ -19,6 +19,7 @@
 #include "bullet_arena.h"  // bullet_arena::base/capacity
 #include "render_arena.h"
 #include "fx_buffers.h"
+#include "sq_gc.h"
 #include "text_vb_heal.h"  // NON-snapshotted region for plugin UI (unsnapshotted scope)
 
 namespace actor2d_log { void watch_arm(uint32_t addr); }  // Dr0 write-watch (VEH logs writer rva)
@@ -1650,6 +1651,7 @@ void install() {
 
     render_arena::init();          // NON-snapshotted region for plugin UI (see render_arena.h)
     render_arena::install_ui_hooks();  // route th155 UI glyph/BFR allocs off the snapshot
+    sq_gc::install();                  // script classes of earlier matches
     fx_buffers::install();             // rollback-safe immutable effect buffers
     text_vb_heal::install();           // rollback-safe String vertex streams (plugins)
 
