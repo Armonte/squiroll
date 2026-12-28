@@ -102,9 +102,10 @@ class Server extends ::manbow.NetworkServer {
             catch(e);
         }else ::network.upnp_port = 0;
         ::network.Initialize();
-        // The game sends further viewers on to the players it already serves, by
-        // address. That cannot work with codes, so the host serves them all.
-        ::network.client_num = by_code ? 8 : 2;
+        // The game keeps its last free place for a viewer who can also reach the
+        // other player directly, and never answers anybody else. That fails behind
+        // most routers and always with codes, so the host has places for viewers.
+        ::network.client_num = 8;
         ::network.inst_connect = this;
         if (!Init(port,::network.client_num)) {
             ::print("cannot listen on port " + port + "\n");
