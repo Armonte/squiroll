@@ -14,6 +14,7 @@
 #include "patch_utils.h"
 #include "fake_lag.h"
 #include "netcode.h"
+#include "gekko_bridge.h"
 #include "log.h"
 #include "lobby.h"
 #include "config.h"
@@ -780,14 +781,28 @@ void thiscall SetLocalInput_hook(ManbowNetworkInputSession* self, void* local_in
 }
 
 // SQUIROLL_AUTOPILOT=1 (tests): tap A through the network menus. The fight
-// itself is driven by SQUIROLL_FAKE_INPUT.
+// itself is driven by SQUIROLL_FAKE_INPUT. =2 also holds directions and mashes
+// buttons before the fight: the first fight frame must not depend on anything
+// but the recorded inputs, or viewers and replays show another match.
 static uint16_t autopilot_input() {
-    static const bool on = [] {
+    static const int mode = [] {
         char v[4] = {};
-        return GetEnvironmentVariableA("SQUIROLL_AUTOPILOT", v, sizeof(v)) && v[0] == '1';
+        return GetEnvironmentVariableA("SQUIROLL_AUTOPILOT", v, sizeof(v)) ? atoi(v) : 0;
     }();
-    if (!on) return 0;
+    if (!mode) return 0;
     static uint32_t writes = 0;
+    if (mode == 2) {
+        const int st = gekko_bridge::battle_state();
+        if (st == 2 || st == 4 || st == 8) {
+            static uint32_t rnd = GetTickCount() | 1;
+            static uint16_t held = 0;
+            if (++writes % 5 == 0) {
+                rnd = rnd * 1664525u + 1013904223u;
+                held = (uint16_t)(rnd >> 16) & 0xFF;   // directions and the first four buttons
+            }
+            return held;
+        }
+    }
     return (++writes % 24) < 3 ? INPUT_B0 : 0;
 }
 

@@ -1262,7 +1262,6 @@ static void     input_rec_load(const uint8_t* blob, uint32_t len);
 // rollback rewind from an EXTERNAL (vanilla netcode) cursor touch.
 static uint32_t g_irec_load_gen = 0;
 static void refresh_vanilla_input_timeouts();   // defined with the round-end drain below
-static bool g_f0_input_reset_done = false;       // per-session frame-0 input baseline (see advance_one_frame)
 static void apply_test_round_frames();
 // LOCKSTEP TRANSITION (2026-09-06, the design that replaces the dual soft
 // disarm): at the round-end latch the gekko session is NOT torn down; it is
@@ -1396,7 +1395,6 @@ static uint8_t seam_window() {
     return (uint8_t)v;
 }
 
-static void reset_input_command_reserves();
 
 // Per-advance consume record ring (see the CONSUME RING block in advance()).
 struct IcRec { int f; uint8_t rb; uint32_t ri0, ri1;
@@ -3367,21 +3365,9 @@ void advance_one_frame() {
             heap_scan_all(g_trace_rb ? "advance(resim)" : "advance(fwd)");
         }
     }
-    // FRAME-0 INPUT BASELINE (dual): the first forward advance of gekko frame 0
-    // is the identical sim point on both peers. Zero the two InputGlobal
-    // natives (stale held direction from the transition — the client entered
-    // round 2 still "holding up": rsv_y 12 vs 0) and reset the InputCommand
-    // reserves, so frame 0 starts from neutral, identical input state.
-    if (!g_solo && g_trace_frame == 0 && !g_trace_rb && !g_f0_input_reset_done) {
-        g_f0_input_reset_done = true;
-        for (const int32_t* probe : { g_ig_probe, g_ig_probe2 }) {
-            if (!probe) continue;
-            int32_t* w = const_cast<int32_t*>(probe);
-            for (int k = 1; k <= 13; ++k) w[k] = 0;   // x, y, b0..b11
-        }
-        reset_input_command_reserves();
-        log_printf("[gekko_bridge] frame-0 input baseline applied (InputGlobals zeroed + command reserves reset)\n");
-    }
+    // Frame 0 starts with whatever the recorded inputs before the fight left in the
+    // hold counters and command buffers. Do not clear them here: viewers and replays
+    // only get the inputs, and one button pressed in the intro gave them another match.
     // FAST-ROUND TEST HOOK, driven by the GEKKO FRAME so both peers do it on the
     // same simulated frame. The old version wrote ::battle.time from the local
     // state machine on each peer's own schedule; the peers then timed out on
@@ -3757,58 +3743,6 @@ void render_one_frame() {
 // ---------------------------------------------------------------- session --
 
 static void apply_test_round_frames();  // defined below; used by init/init_solo
-// ROUND-2 BASELINE PARITY: the transition runs on the vanilla loop, whose
-// input pipeline is not frame-exact across peers, so the players' InputCommand
-// reserve counters (rsv_x/rsv_y/rsv_k*: held-direction / buffered-command
-// history) differ at the next Round_Fight (sqtext f0: rsv_x -7 vs 0 -> DESYNC
-// at round-2 f0). They are pure input history; reset them on BOTH peers at the
-// arm (same sim frame by construction) so gekko frame 0 starts identical.
-static void reset_input_command_reserves() {
-    if (!v) return;
-    SQInteger top = sq_gettop(v);
-    int n = 0, seen = 0; char pre[160] = {0}; size_t pl = 0;
-    sq_pushroottable(v);
-    sq_pushstring(v, _SC("battle"), -1);
-    if (SQ_SUCCEEDED(sq_get(v, -2)) && sq_gettype(v, -1) == OT_TABLE) {          // root battle
-        sq_pushstring(v, _SC("team"), -1);
-        if (SQ_SUCCEEDED(sq_get(v, -2)) && sq_gettype(v, -1) == OT_ARRAY) {      // root battle team
-            SQInteger cnt = sq_getsize(v, -1);
-            for (SQInteger i = 0; i < cnt; ++i) {
-                SQInteger base = sq_gettop(v);                                    // team on top
-                sq_pushinteger(v, i);
-                if (SQ_SUCCEEDED(sq_get(v, -2))) {                                // team t
-                    ++seen;
-                    sq_pushstring(v, _SC("current"), -1);
-                    if (SQ_SUCCEEDED(sq_get(v, -2)) && sq_gettype(v, -1) == OT_INSTANCE) {   // t current
-                        sq_pushstring(v, _SC("command"), -1);
-                        if (SQ_SUCCEEDED(sq_get(v, -2)) && sq_gettype(v, -1) == OT_INSTANCE) { // current command
-                            SQInteger ry = -99, rx = -99;
-                            sq_pushstring(v, _SC("rsv_y"), -1);
-                            if (SQ_SUCCEEDED(sq_get(v, -2))) { sq_getinteger(v, -1, &ry); sq_pop(v, 1); }
-                            sq_pushstring(v, _SC("rsv_x"), -1);
-                            if (SQ_SUCCEEDED(sq_get(v, -2))) { sq_getinteger(v, -1, &rx); sq_pop(v, 1); }
-                            static const SQChar* methods[2] = { _SC("ResetAllReserve"), _SC("Clear") };
-                            for (int m = 0; m < 2; ++m) {
-                                sq_pushstring(v, methods[m], -1);
-                                if (SQ_SUCCEEDED(sq_get(v, -2))) {                // command closure
-                                    sq_push(v, -2);                               // this = command
-                                    if (SQ_FAILED(sq_call(v, 1, SQFalse, SQTrue)))
-                                        log_printf("[gekko_bridge] rsv reset: %s call failed\n", methods[m]);
-                                    sq_pop(v, 1);                                 // closure
-                                }
-                            }
-                            ++n;
-                            pl += (size_t)snprintf(pre + pl, sizeof pre - pl, "[x=%d y=%d]", (int)rx, (int)ry);
-                        } else pl += (size_t)snprintf(pre + pl, sizeof pre - pl, "[no command]");
-                    } else pl += (size_t)snprintf(pre + pl, sizeof pre - pl, "[no current]");
-                }
-                sq_settop(v, base);
-            }
-        } else pl += (size_t)snprintf(pre + pl, sizeof pre - pl, "[no team array]");
-    } else pl += (size_t)snprintf(pre + pl, sizeof pre - pl, "[no battle]");
-    sq_settop(v, top);
-    log_printf("[gekko_bridge] input command reserves reset: teams=%d reset=%d pre=%s\n", seen, n, pre);
-}
 static void install_menu_mash_hook();   // defined below; installs the kbd-poll hook
 
 // ============================================================================
@@ -4759,7 +4693,6 @@ void shutdown() {
     g_between_rounds = false;
     g_lockstep_drain = 0; g_lockstep_delay = -1; g_seam_leave_f = -1;
     reader_unbind();
-    g_f0_input_reset_done = false;
     g_draining = false;
     g_hold_transition = false;
     g_rearm_wait_leave = false;
@@ -4815,6 +4748,7 @@ void hide_unconfirmed_inputs(bool hide) {
     }
 }
 
+int  battle_state()      { int st; return read_battle_state(&st) ? st : -1; }
 bool is_session_started(){ return g_session_started; }
 bool is_holding_transition() { return g_hold_transition; }
 // ARM-HANDSHAKE HOLD FEED (dual). While we are armed but the session has not
@@ -4888,7 +4822,6 @@ static void disarm_for_round_end() {
     if (!g_solo) refresh_vanilla_input_timeouts();   // the vanilla SyncInput resumes next
     if (!g_solo) reader_unbind();                     // give the sim its vanilla input readers back
     if (!g_solo) flush_recorder_rings(false);         // no leftover injected inputs for the vanilla loop
-    g_f0_input_reset_done = false;                    // next session re-applies the frame-0 baseline
     g_active = false;
     g_session_started = false;
     g_watch_for_fight = true;    // pre_arm_poll re-arms at the next Round_Fight
